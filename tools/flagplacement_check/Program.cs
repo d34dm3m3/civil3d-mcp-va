@@ -134,5 +134,135 @@ Check("MR box", Math.Abs(br.MinX + 5.4) < 1e-12 && Math.Abs(br.MaxX - 0.4) < 1e-
   Check("no free spot", !p.Free && p.Candidates > 0, $"score {p.Score:F2}");
 }
 
+// ---------- C265: the placement run (FlagRun) and the search with the review's rules (FlagSearch) ----------
+FlagScene FixtureScene(bool legacy)
+{
+  var s = new FlagScene { Rotation = fx["rotation"]!.GetValue<double>(), Area = Pts(fx["area"]), H = h, Margin = fx["margin"]!.GetValue<double>() };
+  s.Clear["clearance"] = 0.15;
+  s.Clear["structureClearance"] = 0.1;
+  s.Clear["reserve"] = 0.35;
+  if (legacy) s.Search["legacy"] = 1;
+  var k = 0;
+  foreach (var pipe in fx["pipes"]!.AsArray())
+  {
+    var pts = Pts(pipe);
+    for (var i = 0; i + 1 < pts.Count; i++)
+      s.Pipes.Add(new FlagScene.ScenePipe($"P{k++}", "N", pts[i], pts[i + 1], 0, 0, false, false, null, null, 0, 0, null));
+  }
+  foreach (var st in fx["structures"]!.AsArray())
+    s.Structures.Add(new FlagScene.SceneStructure($"S{k++}", "N", "Brunn", st![0]!.GetValue<double>(), st[1]!.GetValue<double>(), st[2]!.GetValue<double>(), false, 0, null, 0, 0, null, null));
+  foreach (var l in fx["soft"]!.AsArray()) s.Soft.Add(Pts(l));
+  foreach (var l in fx["otherLines"]!.AsArray()) s.Hard.Add(new FlagScene.SceneHard(Pts(l), 0.15, false, "line"));
+  foreach (var c in fx["otherCircles"]!.AsArray())
+    s.Hard.Add(new FlagScene.SceneHard(new() { (c![0]!.GetValue<double>(), c[1]!.GetValue<double>()) }, c[2]!.GetValue<double>() + 0.15, false, "circle"));
+  foreach (var t in fx["texts"]!.AsArray()) s.Hard.Add(new FlagScene.SceneHard(Pts(t), 0.1, true, "text"));
+  foreach (var f in fx["flags"]!.AsArray())
+  {
+    var text = f!["text"]!.GetValue<string>();
+    var a = Pts(new JsonArray(f["anchor"]!.DeepClone()))[0];
+    if (Size(f) is { } sz) s.Sizes[FlagScene.Contents(text)] = (sz.W, sz.H, f["descent"] is JsonValue d ? d.GetValue<double>() * h : double.NaN);
+    s.Items.Add(new FlagScene.SceneItem(f["id"]!.GetValue<string>(), a.X, a.Y, text, new(), (f["directions"] as JsonArray)?.Select(x => x!.GetValue<double>()).ToList(), null, new()));
+  }
+  return s;
+}
+{
+  // the run before C265 (search.legacy) is the loop that was in PlaceFlagsCommands: the same positions as Python's
+  var legacy = FlagRun.Run(FixtureScene(true));
+  var same = 0;
+  foreach (var f in fx["flags"]!.AsArray())
+  {
+    var r = legacy.Flags.First(x => x.Id == f!["id"]!.GetValue<string>());
+    var e = f!["expected"]!;
+    var dist = Math.Sqrt(Math.Pow(r.TextX - e["textX"]!.GetValue<double>(), 2) + Math.Pow(r.TextY - e["textY"]!.GetValue<double>(), 2));
+    if ((dist < 0.001 || Math.Abs(r.Score - e["score"]!.GetValue<double>()) < 1e-6) && r.Free == e["free"]!.GetValue<bool>()) same++;
+  }
+  Check("search.legacy places as Python", same == fx["flags"]!.AsArray().Count, $"{same} of {fx["flags"]!.AsArray().Count}");
+
+  // the search: every flag keeps the rules, checked here with geometry of its own
+  var scene = FixtureScene(false);
+  var run = FlagRun.Run(scene);
+  var placed = run.Flags.Where(x => x.Kind == "placed").ToList();
+  static (double X0, double Y0, double X1, double Y1) Bounds(FlagPlacer.Pt[] p) => (p.Min(c => c.X), p.Min(c => c.Y), p.Max(c => c.X), p.Max(c => c.Y));
+  static bool Cross(FlagPlacer.Pt a, FlagPlacer.Pt b, FlagPlacer.Pt c, FlagPlacer.Pt d)
+  {
+    static double O(FlagPlacer.Pt p, FlagPlacer.Pt q, FlagPlacer.Pt r) => (q.X - p.X) * (r.Y - p.Y) - (q.Y - p.Y) * (r.X - p.X);
+    return O(c, d, a) * O(c, d, b) < 0 && O(a, b, c) * O(a, b, d) < 0;
+  }
+  var rotation = scene.Rotation * Math.PI / 180;
+  FlagPlacer.Pt[] Sheet(FlagPlacer.Pt[] p) => p.Select(q => new FlagPlacer.Pt(q.X * Math.Cos(rotation) + q.Y * Math.Sin(rotation), -q.X * Math.Sin(rotation) + q.Y * Math.Cos(rotation))).ToArray();
+  int gaps = 0, crossings = 0, longest = 0;
+  for (var i = 0; i < placed.Count; i++)
+  {
+    if (placed[i].Distance > 18.0 * h + 1e-9) longest++;
+    for (var j = i + 1; j < placed.Count; j++)
+    {
+      var (a0, b0, a1, b1) = Bounds(Sheet(placed[i].Box));
+      var (c0, d0, c1, d1) = Bounds(Sheet(placed[j].Box));
+      var dx = Math.Max(Math.Max(a0 - c1, c0 - a1), 0);
+      var dy = Math.Max(Math.Max(b0 - d1, d0 - b1), 0);
+      if (Math.Sqrt(dx * dx + dy * dy) <= 0.4 * h) gaps++;
+      FlagPlacer.Pt[] l1 = placed[i].Leader, l2 = placed[j].Leader;
+      if (Cross(l1[0], l1[1], l2[0], l2[1]) || Cross(l1[1], l1[2], l2[0], l2[1]) || Cross(l1[0], l1[1], l2[1], l2[2])) crossings++;
+    }
+  }
+  Check("search: every flag free", placed.Count == fx["flags"]!.AsArray().Count && placed.All(x => x.Free && x.Breaks == null),
+    $"{placed.Count(x => x.Free)} of {placed.Count} free{string.Concat(placed.Where(x => x.Breaks != null).Select(x => $"; {x.Id}: {string.Join(", ", x.Breaks!)}"))}");
+  Check("search: frames apart, leaders not crossing, none too long", gaps == 0 && crossings == 0 && longest == 0, $"frames too near {gaps}, crossings {crossings}, too long {longest}");
+  var again = FlagRun.Run(FixtureScene(false));
+  Check("search: the same answer twice", placed.All(x => again.Flags.First(y => y.Id == x.Id) is var y && y.TextX == x.TextX && y.TextY == x.TextY && y.Attach == x.Attach));
+  Check("search: shorter leaders than one flag at a time", placed.Average(x => x.Distance) <= legacy.Flags.Where(x => x.Kind == "placed").Average(x => x.Distance) + 1e-9,
+    $"mean {placed.Average(x => x.Distance) / h:F1} h (before {legacy.Flags.Where(x => x.Kind == "placed").Average(x => x.Distance) / h:F1} h)");
+}
+{
+  // a flag for pipes side by side (crossPipes): its leader crosses them; two flags whose arrows are near each other: no
+  // leader passes the other arrow
+  var s = new FlagScene { Rotation = 0, Area = new() { (0, 0), (100, 0), (100, 100), (0, 100) }, H = 1.0, Margin = 1.0 };
+  s.Pipes.Add(new FlagScene.ScenePipe("A", "N", (40, 45), (60, 45), 0, 0, false, false, null, null, 0, 0, null));
+  s.Pipes.Add(new FlagScene.ScenePipe("B", "N", (40, 47), (60, 47), 0, 0, false, false, null, null, 0, 0, null));
+  s.Items.Add(new FlagScene.SceneItem("strak", 50, 44, "S PP 200\\PD PP 250", new(), null, null, new() { "A", "B" }));
+  s.Items.Add(new FlagScene.SceneItem("near", 51.5, 44, "SNB1", new(), null, null, new()));
+  s.Items.Add(new FlagScene.SceneItem("other", 50, 48.5, "VAV1 AV", new(), null, null, new()));
+  var r = FlagRun.Run(s);
+  var st = r.Flags.First(x => x.Id == "strak");
+  bool Hits(FlagPlacer.Pt a, FlagPlacer.Pt b, double y) => (a.Y - y) * (b.Y - y) <= 0;
+  Check("search: crossPipes reached", st.Free && Hits(st.Leader[0], st.Leader[1], 45) && Hits(st.Leader[0], st.Leader[1], 47), $"leader to ({st.Leader[1].X:F2}, {st.Leader[1].Y:F2})");
+  double Seg(FlagPlacer.Pt p, FlagPlacer.Pt a, FlagPlacer.Pt b)
+  {
+    double dx = b.X - a.X, dy = b.Y - a.Y, l2 = dx * dx + dy * dy;
+    var t = Math.Clamp(((p.X - a.X) * dx + (p.Y - a.Y) * dy) / l2, 0, 1);
+    return Math.Sqrt(Math.Pow(p.X - a.X - t * dx, 2) + Math.Pow(p.Y - a.Y - t * dy, 2));
+  }
+  var arrows = r.Flags.Select(x => (x.Id, P: new FlagPlacer.Pt(x.AnchorX, x.AnchorY))).ToList();
+  var past = r.Flags.Sum(x => arrows.Count(o => o.Id != x.Id && Seg(o.P, x.Leader[0], x.Leader[1]) < 0.48 - 1e-9));
+  Check("search: no leader at another arrow", r.Flags.All(x => x.Free) && past == 0, $"{past}");
+  var missing = FlagRun.Run(new FlagScene
+  {
+    Rotation = 0, Area = s.Area, H = 1.0, Margin = 1.0, Pipes = s.Pipes,
+    Items = new() { new FlagScene.SceneItem("x", 50, 44, "X", new(), null, null, new() { "C" }) },
+  });
+  Check("search: an unknown crossPipes name is reported", missing.Notes is { Count: 1 } && missing.Notes[0].Contains("C"), string.Join("; ", missing.Notes ?? new()));
+}
+{
+  // the bodies as drawn: the gully symbol of the company template (block _DB 1.2 x 0.6, absolute size 0.4, drawn 0.8 x 0.4 m)
+  // turned 90 degrees, a flushing chamber (block _RB 0.3 high, size 0.2, round), a valve (block _AV a line 1.2 high,
+  // size 0.3), a pipe with walls; Size is the symbol's drawn height (measured on plotted sheets, C265)
+  var sym = new FlagScene.SceneSymbol(true, "UserDefinedPart", "_DB", new[] { -0.6, -0.3, 0.6, 0.3 }, "UseAbsoluteUnits", 0.4, 1, 1);
+  var body = FlagRun.BodyOf(new FlagScene.SceneStructure("G", "N", "Rännstensbrunn", 10, 20, 0.2, false, Math.PI / 2, "Box", 0.4, 0.8, "RB", sym), 200)!;
+  double bx0 = body.Min(q => q.X), bx1 = body.Max(q => q.X), by0 = body.Min(q => q.Y), by1 = body.Max(q => q.Y);
+  var rb = FlagRun.BodyOf(new FlagScene.SceneStructure("R", "N", "Rensbrunn", 0, 0, 0.1, false, 0, null, 0.2, 0, "x",
+    new FlagScene.SceneSymbol(true, "UserDefinedPart", "_RB", new[] { -0.15, -0.15, 0.15, 0.15 }, "UseAbsoluteUnits", 0.2, 1, 1, true)), 200)!;
+  var av = FlagRun.BodyOf(new FlagScene.SceneStructure("V", "N", "Ventil", 0, 0, 0.2, true, 0, null, 0, 0, "x",
+    new FlagScene.SceneSymbol(true, "UserDefinedPart", "_AV", new[] { 0.072, -0.6, 0.072, 0.6 }, "UseAbsoluteUnits", 0.3, 1, 1)), 200)!;
+  Check("body: a symbol by its block, size and rotation", Math.Abs(bx1 - bx0 - 0.4) < 1e-9 && Math.Abs(by1 - by0 - 0.8) < 1e-9 && Math.Abs((bx0 + bx1) / 2 - 10) < 1e-9
+    && Math.Abs(rb.Max(q => q.X) - 0.1 / Math.Cos(Math.PI / 24)) < 1e-9 && Math.Abs(av.Max(q => q.Y) - av.Min(q => q.Y) - 0.3) < 1e-9,
+    $"gully {bx1 - bx0:F3} x {by1 - by0:F3}, chamber r {rb.Max(q => q.X):F3}, valve {av.Max(q => q.Y) - av.Min(q => q.Y):F3}");
+  var hidden = FlagRun.BodyOf(new FlagScene.SceneStructure("B", "N", "Brytpunkt", 0, 0, 0.1, true, 0, null, 0, 0, "x", sym with { Visible = false }), 200);
+  var round = FlagRun.BodyOf(new FlagScene.SceneStructure("T", "N", "Brunn", 0, 0, 0.3, false, 0, "Cylinder", 0.6, 0, "x", new FlagScene.SceneSymbol(true, "UseOuterPartBoundary", null, null, "UseDrawingScale", 0, 1, 1)), 200)!;
+  Check("body: a hidden symbol is no body, the outer boundary is the part", hidden == null && Math.Abs(round.Max(q => q.X) - 0.3 / Math.Cos(Math.PI / 24)) < 1e-9);
+  var walls = new FlagScene.ScenePipe("D", "N", (0, 0), (1, 0), 0.45, 0.5, true, true, "UsePartDimensions", "UseDrawingScale", 0, 0, null);
+  var line = walls with { InsideWalls = false, OutsideWalls = false };
+  Check("pipe walls: half the drawn width", Math.Abs(FlagRun.WallHalf(walls, 200) - 0.25) < 1e-12 && FlagRun.WallHalf(line, 200) == 0);
+}
+
 Console.WriteLine(failures == 0 ? "ALL OK" : $"{failures} FAILED");
 return failures == 0 ? 0 : 1;

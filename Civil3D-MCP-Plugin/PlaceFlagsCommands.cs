@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
 using Autodesk.Civil.DatabaseServices;
+using Autodesk.Civil.DatabaseServices.Styles;
 using AcEntity = Autodesk.AutoCAD.DatabaseServices.Entity;
 
 namespace Civil3DMcpPlugin;
@@ -22,7 +23,7 @@ namespace Civil3DMcpPlugin;
 public static class PlaceFlagsCommands
 {
   private sealed record FlagItem(int Index, string Id, double X, double Y, string Text, List<(double X, double Y)> Extra, List<double>? Directions,
-    string? Layer, (double X, double Y)? Fixed);
+    string? Layer, (double X, double Y)? Fixed, List<string> CrossPipes, double Weight);
 
   /// <summary>Attach: the side the text grows to from its text point (ML: to the right); Leaders: the leader lines as
   /// drawn, each arrow, last vertex, landing's end (C262).</summary>
@@ -33,7 +34,7 @@ public static class PlaceFlagsCommands
   /// contents; GapPerH and DoglegPerH: the landing gap and dogleg length addMLeader will draw with, in text heights;
   /// LeftAttach and RightAttach: the style's text attachment for a leader from the left and from the right (C262).</summary>
   private sealed record Scene(List<(double X, double Y)> Area, double Rotation, double? Scale, string? ViewportHandle, List<OldFlag> Old,
-    List<List<(double X, double Y)>> Soft, List<List<(double X, double Y)>> Pipes, List<(double X, double Y, double R)> Structures,
+    List<List<(double X, double Y)>> Soft, List<FlagScene.ScenePipe> Pipes, List<FlagScene.SceneStructure> Structures,
     List<(List<(double X, double Y)> Pts, double R, bool Closed, string What)> Hard, Dictionary<string, int> Counts, List<string> Notes,
     Dictionary<string, (double W, double H, double Descent)> Sizes, double GapPerH, double DoglegPerH, string? Style, string? LeftAttach, string? RightAttach);
 
@@ -132,6 +133,13 @@ public static class PlaceFlagsCommands
     var includeXrefs = ob["includeXrefs"]?.GetValue<bool>() ?? false;
     var softLines = ob["softLines"]?.GetValue<bool>() ?? true;
     var texts = ob["texts"]?.GetValue<bool>() ?? true;
+    // C265: what lies on the sheet itself over the plan viewport (north arrow, legend, notes) is in the way too
+    var paperObjects = ob["paperObjects"]?.GetValue<bool>() ?? true;
+    var search = PluginRuntime.GetParameter(parameters, "search") as JsonObject ?? new JsonObject();
+    var sceneFile = PluginRuntime.GetOptionalString(parameters, "sceneFile")?.Trim();
+    if (!string.IsNullOrEmpty(sceneFile) && (!Path.IsPathFullyQualified(sceneFile) || !Directory.Exists(Path.GetDirectoryName(sceneFile))))
+      throw new JsonRpcDispatchException("CIVIL3D.INVALID_INPUT", $"sceneFile must be a full path in a folder that exists ('{sceneFile}'). Nothing was changed.");
+    if (!string.IsNullOrEmpty(sceneFile)) sceneFile = FileBoundary.ResolveExportPath(sceneFile, true, ".json");   // C267: refused before anything is read
 
     if (PluginRuntime.GetParameter(parameters, "items") is not JsonArray itemList)
       throw new JsonRpcDispatchException("CIVIL3D.INVALID_INPUT", "items must be a list of {id, anchor {x, y}, text}. Nothing was changed.");
@@ -148,7 +156,8 @@ public static class PlaceFlagsCommands
       var extra = (o["extraAnchors"] as JsonArray)?.Select((q, k) => XYOf(q, $"{w}.extraAnchors[{k}]")).ToList() ?? new List<(double X, double Y)>();
       var dirs = (o["directions"] as JsonArray)?.Select((q, k) => Num(q, $"{w}.directions[{k}]")).ToList();
       (double X, double Y)? fixedAt = o["fixed"] != null ? XYOf(o["fixed"], w + ".fixed") : null;
-      return new FlagItem(i, id, x, y, text, extra, dirs, o["layer"] is JsonValue lv && lv.TryGetValue<string>(out var l) && l.Trim().Length > 0 ? l.Trim() : null, fixedAt);
+      return new FlagItem(i, id, x, y, text, extra, dirs, o["layer"] is JsonValue lv && lv.TryGetValue<string>(out var l) && l.Trim().Length > 0 ? l.Trim() : null, fixedAt,
+        Strings(o["crossPipes"]), o["weight"] != null ? Num(o["weight"], w + ".weight") : 1.0);
     }).ToList();
     foreach (var dup in items.GroupBy(it => it.Id, StringComparer.Ordinal).Where(g => g.Count() > 1))
       throw new JsonRpcDispatchException("CIVIL3D.INVALID_INPUT", $"id '{dup.Key}' is given {dup.Count()} times. Nothing was changed.");
@@ -162,10 +171,13 @@ public static class PlaceFlagsCommands
       double? scale = scaleGiven;
       string? usedVp = null;
       Viewport? viewport = null;
+      ObjectId sheetId = ObjectId.Null, paperVpId = ObjectId.Null;
       if (!string.IsNullOrEmpty(layoutName))
       {
         var layout = LayoutCommands.FindLayout(database, transaction, layoutName!);
+        sheetId = layout.BlockTableRecordId;
         var paperVp = ViewportCommands.PaperViewportId(layout, transaction);
+        paperVpId = paperVp;
         var cands = new List<(Viewport Vp, List<double[]> Poly)>();
         foreach (ObjectId id in (BlockTableRecord)transaction.GetObject(layout.BlockTableRecordId, OpenMode.ForRead))
           if (id != paperVp && transaction.GetObject(id, OpenMode.ForRead) is Viewport vp && ViewportCommands.ModelPolygon(vp) is { } poly)
@@ -201,10 +213,17 @@ public static class PlaceFlagsCommands
 
       // layers that do not show: off or frozen in the drawing, frozen in the viewport
       var hidden = new HashSet<ObjectId>();
+      var hiddenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
       var lt = (LayerTable)transaction.GetObject(database.LayerTableId, OpenMode.ForRead);
       foreach (ObjectId lid in lt)
-        if (transaction.GetObject(lid, OpenMode.ForRead) is LayerTableRecord l && (l.IsOff || l.IsFrozen)) hidden.Add(lid);
-      if (viewport != null) foreach (ObjectId lid in viewport.GetFrozenLayers()) hidden.Add(lid);
+        if (transaction.GetObject(lid, OpenMode.ForRead) is LayerTableRecord l && (l.IsOff || l.IsFrozen)) { hidden.Add(lid); hiddenNames.Add(l.Name); }
+      var hiddenOnSheet = new HashSet<ObjectId>(hidden);   // the sheet's own objects: a viewport freeze does not hide them
+      if (viewport != null)
+        foreach (ObjectId lid in viewport.GetFrozenLayers())
+        {
+          hidden.Add(lid);
+          if (transaction.GetObject(lid, OpenMode.ForRead) is LayerTableRecord l) hiddenNames.Add(l.Name);
+        }
 
       // ---- the prefix's flags and whether they were moved by hand
       var old = new List<OldFlag>();
@@ -304,9 +323,79 @@ public static class PlaceFlagsCommands
       counts0["textsEstimated"] = unmeasured.Count;
       var oldHandles = old.Select(o => o.Handle).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-      // ---- networks: pipes (soft x 10, hard, reserved) and structure bodies (hard)
-      var pipes = new List<List<(double X, double Y)>>();
-      var structures = new List<(double X, double Y, double R)>();
+      // ---- networks: pipes (soft x 10, hard, reserved) and structure bodies (hard). C265: read with what their styles
+      // draw in plan (a pipe's walls, a structure's symbol and its size), and the parts on the line (valves, hydrants)
+      // too, so that FlagRun can test the body that is drawn. Before, a pipe was its centre line and a structure a
+      // circle of its inner diameter, and a valve was no obstacle at all.
+      var pipes = new List<FlagScene.ScenePipe>();
+      var structures = new List<FlagScene.SceneStructure>();
+      bool Shown(Autodesk.Civil.DatabaseServices.Styles.DisplayStyle ds) => ds.Visible && !(ds.Layer is { Length: > 0 } ln && hiddenNames.Contains(ln));
+      static double Try(Func<double> f) { try { var v = f(); return double.IsFinite(v) ? v : 0; } catch (Exception) { return 0; } }
+      var pipeStyles = new Dictionary<ObjectId, (bool In, bool Out, string? Type, string? Units, double Inner, double Outer, string? Name)>();
+      (bool In, bool Out, string? Type, string? Units, double Inner, double Outer, string? Name) PipeStyleOf(ObjectId id)
+      {
+        if (pipeStyles.TryGetValue(id, out var v)) return v;
+        v = (false, false, null, null, 0, 0, null);
+        try
+        {
+          if (!id.IsNull && transaction.GetObject(id, OpenMode.ForRead) is PipeStyle ps)
+          {
+            var po = ps.PlanOption;
+            v = (Shown(ps.GetDisplayStylePlan(PipeDisplayStylePlanType.InsideWalls)), Shown(ps.GetDisplayStylePlan(PipeDisplayStylePlanType.OutsideWalls)),
+              po.WallSizeType.ToString(), po.WallSizeOptions.ToString(), po.InnerDiameter, po.OuterDiameter, ps.Name);
+          }
+        }
+        catch (Exception e) when (e is Autodesk.AutoCAD.Runtime.Exception or InvalidOperationException or ArgumentException) { }
+        pipeStyles[id] = v;
+        return v;
+      }
+      // a symbol block's extents in its own units, and whether its outline is a circle (a circle as wide as the block)
+      var blockExtents = new Dictionary<string, (double[]? Box, bool Round)>(StringComparer.OrdinalIgnoreCase);
+      (double[]? Box, bool Round) BlockExtentsOf(string? name)
+      {
+        if (string.IsNullOrEmpty(name)) return (null, false);
+        if (blockExtents.TryGetValue(name, out var found)) return found;
+        double[]? box = null;
+        var widest = 0.0;
+        try
+        {
+          var bt = (BlockTable)transaction.GetObject(database.BlockTableId, OpenMode.ForRead);
+          if (bt.Has(name))
+            foreach (ObjectId eid in (BlockTableRecord)transaction.GetObject(bt[name], OpenMode.ForRead))
+              if (transaction.GetObject(eid, OpenMode.ForRead) is AcEntity en && en is not AttributeDefinition)
+                try
+                {
+                  var x = en.GeometricExtents;
+                  box = box == null ? new[] { x.MinPoint.X, x.MinPoint.Y, x.MaxPoint.X, x.MaxPoint.Y }
+                    : new[] { Math.Min(box[0], x.MinPoint.X), Math.Min(box[1], x.MinPoint.Y), Math.Max(box[2], x.MaxPoint.X), Math.Max(box[3], x.MaxPoint.Y) };
+                  if (en is Circle circle) widest = Math.Max(widest, 2 * circle.Radius);
+                }
+                catch (Autodesk.AutoCAD.Runtime.Exception) { }
+        }
+        catch (Autodesk.AutoCAD.Runtime.Exception) { }
+        var info = (box, box != null && widest >= 0.95 * Math.Max(box[2] - box[0], box[3] - box[1]));
+        blockExtents[name] = info;
+        return info;
+      }
+      var structureStyles = new Dictionary<ObjectId, (FlagScene.SceneSymbol? Symbol, string? Name)>();
+      (FlagScene.SceneSymbol? Symbol, string? Name) StructureStyleOf(ObjectId id)
+      {
+        if (structureStyles.TryGetValue(id, out var v)) return v;
+        v = (null, null);
+        try
+        {
+          if (!id.IsNull && transaction.GetObject(id, OpenMode.ForRead) is StructureStyle ss)
+          {
+            var po = ss.PlanOption;
+            var (blockBox, blockRound) = BlockExtentsOf(po.SymbolBlockName);
+            v = (new FlagScene.SceneSymbol(Shown(ss.GetDisplayStylePlan(StructureDisplayStylePlanType.Structure)), po.PlanViewOptions.ToString(), po.SymbolBlockName,
+              blockBox, po.SizeType.ToString(), po.Size, po.SymbolBlockXScale, po.SymbolBlockYScale, blockRound), ss.Name);
+          }
+        }
+        catch (Exception e) when (e is Autodesk.AutoCAD.Runtime.Exception or InvalidOperationException or ArgumentException) { }
+        structureStyles[id] = v;
+        return v;
+      }
       var names = PipeNetworkCommands.ListPipeNetworkNames(civilDoc, transaction).Where(n => networks.Any(p => PipeNetworkCommands.NetworkNameMatch(p, n))).ToList();
       foreach (var nn in names)
       {
@@ -317,22 +406,34 @@ public static class PlaceFlagsCommands
             var a = (p.StartPoint.X, p.StartPoint.Y); var b = (p.EndPoint.X, p.EndPoint.Y);
             if (Math.Sqrt(Math.Pow(a.Item1 - b.Item1, 2) + Math.Pow(a.Item2 - b.Item2, 2)) > 0.05
                 && !(Math.Max(a.Item1, b.Item1) < minX || Math.Min(a.Item1, b.Item1) > maxX || Math.Max(a.Item2, b.Item2) < minY || Math.Min(a.Item2, b.Item2) > maxY))
-              pipes.Add(new List<(double X, double Y)> { a, b });
+            {
+              var st = PipeStyleOf(p.StyleId);
+              pipes.Add(new FlagScene.ScenePipe(p.Name, nn, a, b, Try(() => p.InnerDiameterOrWidth), Try(() => p.OuterDiameterOrWidth), st.In, st.Out, st.Type, st.Units,
+                st.Inner, st.Outer, st.Name));
+            }
           }
         foreach (ObjectId sid in net.GetStructureIds())
-          if (transaction.GetObject(sid, OpenMode.ForRead) is Structure s && !PipeNetworkCommands.InlineFamilies.Contains(s.PartFamilyName ?? "") && !hidden.Contains(s.LayerId)
+          if (transaction.GetObject(sid, OpenMode.ForRead) is Structure s && !hidden.Contains(s.LayerId)
               && s.Location.X >= minX && s.Location.X <= maxX && s.Location.Y >= minY && s.Location.Y <= maxY)
           {
+            var family = s.PartFamilyName ?? "";
             double r;
             try { r = Math.Max(s.InnerDiameterOrWidth / 2, 0.1); } catch (Exception) { r = 0.2; }
-            structures.Add((s.Location.X, s.Location.Y, r));
+            string? shape = null;
+            try { shape = s.BoundingShape.ToString(); } catch (Exception) { }
+            var (symbol, partStyle) = StructureStyleOf(s.StyleId);
+            structures.Add(new FlagScene.SceneStructure(s.Name, nn, family, s.Location.X, s.Location.Y, r, PipeNetworkCommands.InlineFamilies.Contains(family),
+              Try(() => s.Rotation), shape, Try(() => s.DiameterOrWidth), Try(() => s.Length), partStyle, symbol));
           }
       }
 
       // ---- other objects: soft lines, hard objects on the given layers, texts
       var soft = new List<List<(double X, double Y)>>();
       var hard = new List<(List<(double X, double Y)> Pts, double R, bool Closed, string What)>();
-      var counts = new Dictionary<string, int>(counts0) { ["networks"] = names.Count, ["pipes"] = pipes.Count, ["structures"] = structures.Count };
+      var counts = new Dictionary<string, int>(counts0)
+      {
+        ["networks"] = names.Count, ["pipes"] = pipes.Count, ["structures"] = structures.Count(s => !s.Inline), ["inlineParts"] = structures.Count(s => s.Inline),
+      };
       bool HardLayer(string layer) => hardLayers.Any(s => layer.Contains(s, StringComparison.OrdinalIgnoreCase));
       var step = Math.Max(0.25 * h, 0.05);
       List<(double X, double Y)> Sample(Curve c, Matrix3d xf)
@@ -458,75 +559,93 @@ public static class PlaceFlagsCommands
         }
       }
       Collect((BlockTableRecord)transaction.GetObject(SymbolUtilityServices.GetBlockModelSpaceId(database), OpenMode.ForRead), Matrix3d.Identity, 0, "model");
+
+      // ---- C265: what lies on the sheet itself over the plan viewport (north arrow, legend, notes, another viewport)
+      // hides the plan as a text in the model does: hard, as its box taken to the model. Before, only model space was
+      // read, and a flag could land on the north arrow (on a test sheet a flag lay 0.4 mm into it).
+      if (paperObjects && viewport != null && !sheetId.IsNull)
+      {
+        var mc = ViewportCommands.ModelCenter(viewport);
+        double tw = -viewport.TwistAngle, cs = Math.Cos(tw), sn = Math.Sin(tw), k = viewport.CustomScale;
+        double cx = viewport.CenterPoint.X, cy = viewport.CenterPoint.Y, hw = viewport.Width / 2, hv = viewport.Height / 2;
+        (double X, double Y) OnModel(double px, double py)
+        {
+          double dx = (px - cx) / k, dy = (py - cy) / k;
+          return (mc.X + dx * cs - dy * sn, mc.Y + dx * sn + dy * cs);
+        }
+        var paperR = (ob["paperClearance"]?.GetValue<double>() ?? 0.4) * (ob["paperClearance"] == null ? h : 1);
+        foreach (ObjectId oid in (BlockTableRecord)transaction.GetObject(sheetId, OpenMode.ForRead))
+        {
+          if (oid == paperVpId || oid == viewport.ObjectId) continue;
+          if (transaction.GetObject(oid, OpenMode.ForRead) is not AcEntity e || hiddenOnSheet.Contains(e.LayerId)) continue;
+          if (e is not (BlockReference or DBText or MText or MLeader or Viewport or Hatch or Solid or Wipeout or RasterImage)) continue;
+          Extents3d ext;
+          try { ext = e.GeometricExtents; } catch (Exception) { continue; }
+          double x0 = Math.Max(ext.MinPoint.X, cx - hw), x1 = Math.Min(ext.MaxPoint.X, cx + hw), y0 = Math.Max(ext.MinPoint.Y, cy - hv), y1 = Math.Min(ext.MaxPoint.Y, cy + hv);
+          if (x1 <= x0 || y1 <= y0) continue;   // not over the viewport
+          // the sheet's frame, a title block around the view or a mask under it covers the view without hiding it
+          if ((x1 - x0) * (y1 - y0) > 0.25 * viewport.Width * viewport.Height) { counts["paperObjectsSkipped"] = counts.GetValueOrDefault("paperObjectsSkipped") + 1; continue; }
+          hard.Add((new() { OnModel(x0, y0), OnModel(x1, y0), OnModel(x1, y1), OnModel(x0, y1) }, paperR, true, "paper:" + e.GetType().Name + ":" + e.Layer));
+          counts["paperObjects"] = counts.GetValueOrDefault("paperObjects") + 1;
+        }
+      }
       return new Scene(area, rotation, scale, usedVp, old, soft, pipes, structures, hard, counts, notes, sizes, gapPerH, doglegPerH, styleName, leftAttach, rightAttach);
     });
 
     var hModel = hGiven ?? hMm!.Value * scene.Scale!.Value / 1000.0;
-    double Scaled(string key, double perH) => ob[key] is JsonNode n ? Num(n, "obstacles." + key) : perH * hModel;
     var margin = PluginRuntime.GetOptionalDouble(parameters, "margin") ?? 1.0 * hModel;
     var inset = PluginRuntime.GetOptionalDouble(parameters, "inset") ?? 0.0;
 
-    // ---- place
-    // C262: the frame and the landing as addMLeader draws them (from the multileader style), and the least distances
-    // between two flags' frames and between a leader and another flag's frame
-    var flagGap = Scaled("flagClearance", 0.4);
-    var leaderGap = Scaled("leaderClearance", 0.12);
-    var placer = new FlagPlacer(scene.Rotation, scene.Area, margin)
-    {
-      FrameGap = scene.GapPerH, Dogleg = scene.DoglegPerH, FlagGap = Math.Max(0, flagGap) / hModel, LeaderGap = Math.Max(0, leaderGap) / hModel,
-    };
-    (double W, double H)? SizeOf(string? text) => text != null && scene.Sizes.TryGetValue(AsContents(text), out var sz) ? (sz.W, sz.H) : null;
-    // C262: the landing's height below the text's top by the style's attachment (measured for "bottom of top line" and
-    // "underline top line", the template's Ledningsflagga); another attachment or an unmeasured text: LandingDrop x h
-    double? DropFor(string? attach, (double Left, double Right) d) => attach switch
-    {
-      nameof(TextAttachmentType.AttachmentBottomOfTop) => d.Left,
-      nameof(TextAttachmentType.AttachmentBottomOfTopLine) => d.Right,
-      _ => null,
-    };
-    (double Left, double Right)? DropOf(string? text)
-    {
-      if (text == null || !scene.Sizes.TryGetValue(AsContents(text), out var sz) || double.IsNaN(sz.Descent)) return null;
-      var d = FlagPlacer.LandingDrops(hModel, sz.Descent);
-      var fallback = placer.LandingDrop * hModel;
-      return (DropFor(scene.LeftAttach, d) ?? fallback, DropFor(scene.RightAttach, d) ?? fallback);
-    }
-    var landingMeasured = DropFor(scene.LeftAttach, (0, 0)) != null && DropFor(scene.RightAttach, (0, 0)) != null;
-    static double[][] Rounded(FlagPlacer.Pt[] pts) => pts.Select(q => new[] { Math.Round(q.X, 4), Math.Round(q.Y, 4) }).ToArray();
-    foreach (var pts in scene.Pipes)
-    {
-      placer.AddSoftLine(pts, FlagPlacer.NetworkWeight);
-      placer.ReserveBuffered(pts, Scaled("reserve", 0.35));
-      placer.AddHard(pts, Scaled("clearance", 0.15));
-    }
-    foreach (var (x, y, r) in scene.Structures) placer.AddHard(new[] { (x, y) }, r + Scaled("structureClearance", 0.1));
-    foreach (var pts in scene.Soft) placer.AddSoftLine(pts);
-    foreach (var (pts, r, closed, _) in scene.Hard) placer.AddHard(pts, r, closed);
-
+    // ---- place. C265: the scene as plain data and the run in FlagRun (FlagPlacementRun.cs), so that the same run can be
+    // replayed outside Civil 3D on the scene written to sceneFile (tools/flagplacement_replay)
     var byId = scene.Old.GroupBy(o => o.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
-    // hand-moved flags first: they stay where the user put them and the others keep clear of them
-    var manualOut = new List<Dictionary<string, object?>>();
+    var fs = new FlagScene
+    {
+      Layout = layoutName, IdPrefix = idPrefix, Rotation = scene.Rotation, Area = scene.Area, Scale = scene.Scale, H = hModel, Margin = margin, Inset = inset,
+      GapPerH = scene.GapPerH, DoglegPerH = scene.DoglegPerH, Style = scene.Style, LeftAttach = scene.LeftAttach, RightAttach = scene.RightAttach,
+      Pipes = scene.Pipes, Structures = scene.Structures, Soft = scene.Soft,
+      Hard = scene.Hard.Select(x => new FlagScene.SceneHard(x.Pts, x.R, x.Closed, x.What)).ToList(), Sizes = scene.Sizes,
+    };
+    foreach (var key in FlagRun.ClearKeys)
+      if (ob[key] is JsonNode n) fs.Clear[key] = Num(n, "obstacles." + key);
+    foreach (var kv in search)
+    {
+      if (!FlagRun.SearchDefaults.ContainsKey(kv.Key))
+        throw new JsonRpcDispatchException("CIVIL3D.INVALID_INPUT", $"search.{kv.Key} is not known (known: {string.Join(", ", FlagRun.SearchDefaults.Keys)}). Nothing was changed.");
+      fs.Search[kv.Key] = kv.Value is JsonValue bv && bv.TryGetValue<bool>(out var flag) ? (flag ? 1 : 0) : Num(kv.Value, "search." + kv.Key);
+    }
+    foreach (var it in items) fs.Items.Add(new FlagScene.SceneItem(it.Id, it.X, it.Y, it.Text, it.Extra, it.Directions, it.Fixed, it.CrossPipes, it.Weight));
+    // hand-moved flags stay where the user put them and the others keep clear of them
     foreach (var it in items)
       if (byId.TryGetValue(it.Id, out var o) && o.Manual)
       {
         var a = o.Arrows.Count > 0 ? o.Arrows[0] : (it.X, it.Y);
         // C262: the text it shows after this run, on the side it has in the drawing, with its leaders as drawn
         var shown = manualText == "update" ? it.Text : o.Contents ?? it.Text;
-        var m = placer.AddPlacedFlag(a.Item1, a.Item2, o.TextX, o.TextY, shown, hModel, SizeOf(shown), o.Attach, o.Leaders, DropOf(shown));
+        fs.Manuals.Add(new FlagScene.SceneManual(it.Id, a.Item1, a.Item2, o.TextX, o.TextY, shown, o.Attach, o.Leaders));
+      }
+    string? sceneWritten = null;
+    if (!string.IsNullOrEmpty(sceneFile))
+    {
+      // C267: through FileBoundary (export roots, local disk, atomic) like every other file the plugin writes
+      sceneWritten = FileBoundary.WriteAllTextAtomic(sceneFile, fs.ToJson().ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = false, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }),
+        new System.Text.UTF8Encoding(false), true, ".json");
+    }
+    var run = FlagRun.Run(fs);
+    var placer = run.Placer;
+    var landingMeasured = run.LandingMeasured;
+    var result = run.Flags.ToDictionary(f => f.Id, StringComparer.Ordinal);
+    static double[][] Rounded(FlagPlacer.Pt[] pts) => pts.Select(q => new[] { Math.Round(q.X, 4), Math.Round(q.Y, 4) }).ToArray();
+
+    var manualOut = new List<Dictionary<string, object?>>();
+    foreach (var it in items)
+      if (byId.TryGetValue(it.Id, out var o) && o.Manual && result.TryGetValue(it.Id, out var m))
         manualOut.Add(new Dictionary<string, object?>
         {
           ["id"] = it.Id, ["handle"] = o.Handle, ["text"] = new[] { Math.Round(o.TextX, 3), Math.Round(o.TextY, 3) }, ["reason"] = o.Reason,
           ["textDiffers"] = !string.Equals(o.Contents, AsContents(it.Text), StringComparison.Ordinal),
-          ["attach"] = m.Attach, ["box"] = Rounded(m.BoxModel), ["leader"] = Rounded(m.LeaderModel), ["measured"] = SizeOf(shown) != null,
+          ["attach"] = m.Attach, ["box"] = Rounded(m.Box), ["leader"] = Rounded(m.Leader), ["measured"] = m.Measured,
         });
-      }
-    var fixedFlags = new Dictionary<string, (FlagPlacer.Pt[] BoxModel, FlagPlacer.Pt[] LeaderModel, string Attach)>(StringComparer.Ordinal);
-    foreach (var it in items.Where(i => i.Fixed != null && !(byId.TryGetValue(i.Id, out var o) && o.Manual)))
-    {
-      var f = placer.AddPlacedFlag(it.X, it.Y, it.Fixed!.Value.X, it.Fixed.Value.Y, it.Text, hModel, SizeOf(it.Text), drop: DropOf(it.Text));
-      foreach (var q in it.Extra) placer.AddLeader(new[] { q, (f.LeaderModel[1].X, f.LeaderModel[1].Y), (f.LeaderModel[2].X, f.LeaderModel[2].Y) });
-      fixedFlags[it.Id] = f;
-    }
 
     var placed = new List<Dictionary<string, object?>>();
     var noFree = new List<string>();
@@ -562,34 +681,36 @@ public static class PlaceFlagsCommands
         drawItems.Add(Item(it, ax, ay, tx, ty, text, extra, new JsonObject { ["manual"] = true, ["at"] = new JsonArray(ax, ay, tx, ty), ["text"] = text }));
         continue;
       }
+      var p = result[it.Id];
       if (it.Fixed is { } fx)
       {
         drawItems.Add(Item(it, it.X, it.Y, fx.X, fx.Y, it.Text, it.Extra, null));
-        var ff = fixedFlags[it.Id];
         placed.Add(new Dictionary<string, object?>
         {
           ["id"] = it.Id, ["anchor"] = new[] { it.X, it.Y }, ["text"] = new[] { fx.X, fx.Y }, ["fixed"] = true, ["free"] = null,
-          ["attach"] = ff.Attach, ["box"] = Rounded(ff.BoxModel), ["leader"] = Rounded(ff.LeaderModel), ["measured"] = SizeOf(it.Text) != null,
+          ["attach"] = p.Attach, ["box"] = Rounded(p.Box), ["leader"] = Rounded(p.Leader), ["measured"] = p.Measured,
         });
         continue;
       }
-      if (!placer.InsideArea(it.X, it.Y, inset)) { outside.Add(it.Id); continue; }
-      var p = placer.Place(it.X, it.Y, it.Text, hModel, it.Directions, size: SizeOf(it.Text), drop: DropOf(it.Text));
-      foreach (var q in it.Extra) placer.AddLeader(new[] { q, (p.LeaderModel[1].X, p.LeaderModel[1].Y), (p.LeaderModel[2].X, p.LeaderModel[2].Y) });
+      if (p.Kind == "outside") { outside.Add(it.Id); continue; }
       var (txr, tyr) = (Math.Round(p.TextX, 4), Math.Round(p.TextY, 4));
       drawItems.Add(Item(it, it.X, it.Y, txr, tyr, it.Text, it.Extra, null));
       if (!p.Free) noFree.Add(it.Id);
       // C262: box = the frame's corners and leader = arrow, last vertex, landing's end (model), so a script can check
       // the placement against the plot; measured = the text's size was measured (false: estimated)
-      placed.Add(new Dictionary<string, object?>
+      var row = new Dictionary<string, object?>
       {
         ["id"] = it.Id, ["anchor"] = new[] { it.X, it.Y }, ["text"] = new[] { txr, tyr }, ["free"] = p.Free, ["score"] = Math.Round(p.Score, 3),
         ["attach"] = p.Attach, ["distance"] = Math.Round(p.Distance, 3), ["angleDeg"] = p.AngleDeg, ["candidates"] = p.Candidates,
-        ["box"] = Rounded(p.BoxModel), ["leader"] = Rounded(p.LeaderModel), ["measured"] = SizeOf(it.Text) != null,
-      });
+        ["box"] = Rounded(p.Box), ["leader"] = Rounded(p.Leader), ["measured"] = p.Measured,
+      };
+      // C265: the rules a flag without a free position breaks where it was put
+      if (p.Breaks is { Count: > 0 }) row["breaks"] = p.Breaks;
+      placed.Add(row);
     }
 
     var warnings = new List<string>(scene.Notes);
+    if (run.Notes != null) warnings.AddRange(run.Notes);
     if (!landingMeasured)
       warnings.Add($"multileader style '{scene.Style}' attaches the text as {scene.LeftAttach} / {scene.RightAttach}: the landing's height is known only for AttachmentBottomOfTop and AttachmentBottomOfTopLine and is taken as {placer.LandingDrop.ToString(CultureInfo.InvariantCulture)} text heights below the text's top");
     var replace = eraseStale;
@@ -613,6 +734,8 @@ public static class PlaceFlagsCommands
       },
       ["counts"] = new Dictionary<string, int> { ["placed"] = placed.Count, ["manual"] = manualOut.Count, ["noFreeSpot"] = noFree.Count, ["skippedOutside"] = outside.Count },
     };
+    if (run.Search != null) answer["search"] = run.Search;
+    if (sceneWritten != null) answer["sceneFile"] = sceneWritten;
     if (dryRun)
     {
       var stale = scene.Old.Where(o => items.All(i => i.Id != o.Id)).Select(o => o.Id).ToList();

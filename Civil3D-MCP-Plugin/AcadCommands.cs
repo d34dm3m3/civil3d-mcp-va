@@ -256,7 +256,7 @@ public static class AcadCommands
       throw new JsonRpcDispatchException("CIVIL3D.INVALID_INPUT", "createPolyline requires at least two points.");
     }
 
-    var closed = PluginRuntime.GetOptionalInt(parameters, "closed") == 1;
+    var closed = PluginRuntime.GetOptionalFlag(parameters, "closed");
     var layerName = PluginRuntime.GetOptionalString(parameters, "layer");
     var createLayer = PluginRuntime.GetOptionalBool(parameters, "createLayer") ?? false;
     var constantWidth = PluginRuntime.GetOptionalDouble(parameters, "width");
@@ -499,19 +499,45 @@ public static class AcadCommands
     var rotation = TextRotation(parameters);
     var layerName = PluginRuntime.GetOptionalString(parameters, "layer");
     var createLayer = PluginRuntime.GetOptionalBool(parameters, "createLayer") ?? false;
+    // C266: text style and justification (x, y is then the alignment point), as block_entities_edit's text (C68).
+    var styleName = PluginRuntime.GetOptionalString(parameters, "textStyle");
+    var justifyText = PluginRuntime.GetOptionalString(parameters, "justify");
+    var justify = AttachmentPoint.BaseLeft;
+    if (justifyText != null && !Enum.TryParse(justifyText, false, out justify))
+    {
+      throw new JsonRpcDispatchException("CIVIL3D.INVALID_INPUT", $"createText: justify '{justifyText}' is not an AutoCAD attachment point (BaseLeft, MiddleCenter, ...). Nothing was changed.");
+    }
+    var widthFactor = PluginRuntime.GetOptionalDouble(parameters, "widthFactor");
+    if (widthFactor is <= 0)
+    {
+      throw new JsonRpcDispatchException("CIVIL3D.INVALID_INPUT", "createText: widthFactor must be > 0. Nothing was changed.");
+    }
 
     return CivilExecution.WriteAsync<object?>((doc, civilDoc, database, transaction) =>
     {
       var blockTable = CivilObjectUtils.GetRequiredObject<BlockTable>(transaction, database.BlockTableId, OpenMode.ForRead);
       var modelSpace = CivilObjectUtils.GetRequiredObject<BlockTableRecord>(transaction, blockTable[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
-
-      using var dbText = new DBText
+      ObjectId? styleId = null;
+      if (styleName != null)
       {
-        TextString = text,
-        Position = new Point3d(x, y, z),
-        Height = height,
-        Rotation = rotation,
-      };
+        var styles = CivilObjectUtils.GetRequiredObject<TextStyleTable>(transaction, database.TextStyleTableId, OpenMode.ForRead);
+        if (!styles.Has(styleName))
+        {
+          throw new JsonRpcDispatchException("CIVIL3D.INVALID_INPUT", $"createText: text style '{styleName}' does not exist (see textstyles_list). Nothing was changed.");
+        }
+        styleId = styles[styleName];
+      }
+
+      using var dbText = new DBText();
+      dbText.SetDatabaseDefaults(database);
+      dbText.TextString = text;
+      dbText.Height = height;
+      dbText.Rotation = rotation;
+      if (styleId is ObjectId sid) dbText.TextStyleId = sid;
+      if (widthFactor is double wf) dbText.WidthFactor = wf;
+      dbText.Justify = justify;
+      dbText.Position = new Point3d(x, y, z);
+      if (justify != AttachmentPoint.BaseLeft) dbText.AlignmentPoint = new Point3d(x, y, z);
 
       if (NamedLayer(database, transaction, layerName, createLayer) is ObjectId layerId)
       {
@@ -520,8 +546,19 @@ public static class AcadCommands
 
       var textId = modelSpace.AppendEntity(dbText);
       transaction.AddNewlyCreatedDBObject(dbText, true);
+      if (justify != AttachmentPoint.BaseLeft) dbText.AdjustAlignment(database);
 
       var created = CivilObjectUtils.GetRequiredObject<DBText>(transaction, textId, OpenMode.ForRead);
+      double[]? extents = null;
+      try
+      {
+        var e = created.GeometricExtents;
+        extents = new[] { e.MinPoint.X, e.MinPoint.Y, e.MaxPoint.X, e.MaxPoint.Y };
+      }
+      catch (Autodesk.AutoCAD.Runtime.Exception)
+      {
+        // empty text has no extents
+      }
 
       return new Dictionary<string, object?>
       {
@@ -530,8 +567,14 @@ public static class AcadCommands
         ["x"] = created.Position.X,
         ["y"] = created.Position.Y,
         ["z"] = created.Position.Z,
+        ["alignmentX"] = created.Justify == AttachmentPoint.BaseLeft ? created.Position.X : created.AlignmentPoint.X,
+        ["alignmentY"] = created.Justify == AttachmentPoint.BaseLeft ? created.Position.Y : created.AlignmentPoint.Y,
+        ["justify"] = created.Justify.ToString(),
+        ["textStyle"] = ((TextStyleTableRecord)transaction.GetObject(created.TextStyleId, OpenMode.ForRead)).Name,
+        ["widthFactor"] = created.WidthFactor,
         ["height"] = created.Height,
         ["rotation"] = created.Rotation,
+        ["extents"] = extents,
         ["layer"] = created.Layer,
       };
     });
@@ -545,7 +588,7 @@ public static class AcadCommands
       throw new JsonRpcDispatchException("CIVIL3D.INVALID_INPUT", "create3dPolyline requires at least two points.");
     }
 
-    var closed = PluginRuntime.GetOptionalInt(parameters, "closed") == 1;
+    var closed = PluginRuntime.GetOptionalFlag(parameters, "closed");
     var layerName = PluginRuntime.GetOptionalString(parameters, "layer");
 
     return CivilExecution.WriteAsync<object?>((doc, civilDoc, database, transaction) =>

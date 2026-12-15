@@ -413,4 +413,19 @@ public static class PluginRuntime
     return value == null ? null : value.GetValue<bool>();
   }
 
+  /// <summary>C264: a flag given as true/false or 1/0 (createPolyline "closed" is documented as bool but was read
+  /// as an int, so true and false both failed with "cannot be converted to System.Int32").</summary>
+  public static bool GetOptionalFlag(JsonObject? parameters, string name)
+  {
+    if (GetParameter(parameters, name) is not JsonValue value)
+      return false;
+    if (value.TryGetValue<bool>(out var b))
+      return b;
+    if (value.TryGetValue<int>(out var i))
+      return i != 0;
+    if (value.TryGetValue<double>(out var d))
+      return d != 0;
+    throw new JsonRpcDispatchException("CIVIL3D.INVALID_INPUT", $"{name} must be true/false or 1/0. Nothing was changed.");
+  }
+
 }

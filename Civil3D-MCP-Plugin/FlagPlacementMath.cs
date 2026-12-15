@@ -71,7 +71,7 @@ public sealed class FlagPlacer
   private sealed record Soft(Pt A, Pt B, double Weight, int Group, bool StartIsEnd, bool EndIsEnd, Box Bounds);
 
   /// <summary>A hard obstacle: points (a point, a polyline, or a closed convex polygon) grown by Radius.</summary>
-  private sealed record Hard(Pt[] Points, bool Closed, double Radius, Box Bounds);
+  private sealed record Hard(Pt[] Points, bool Closed, double Radius, Box Bounds, string? What = null);
 
   /// <summary>A placed or reserved area (convex polygon) for the soft score.</summary>
   private sealed record Area(Pt[] Poly, Box Bounds);
@@ -120,7 +120,7 @@ public sealed class FlagPlacer
 
   public (double X, double Y) ToModel(Pt p) => (_ox + p.X * _cos - p.Y * _sin, _oy + p.X * _sin + p.Y * _cos);
 
-  private static Box BoundsOf(IEnumerable<Pt> pts, double grow = 0)
+  internal static Box BoundsOf(IEnumerable<Pt> pts, double grow = 0)
   {
     double x0 = double.MaxValue, y0 = double.MaxValue, x1 = double.MinValue, y1 = double.MinValue;
     foreach (var p in pts) { x0 = Math.Min(x0, p.X); y0 = Math.Min(y0, p.Y); x1 = Math.Max(x1, p.X); y1 = Math.Max(y1, p.Y); }
@@ -145,11 +145,48 @@ public sealed class FlagPlacer
 
   /// <summary>A hard obstacle: a box may not come within radius of it (a point = a circle, a polyline = a buffered
   /// line, closed = a convex polygon, e.g. an existing text's box).</summary>
-  public void AddHard(IReadOnlyList<(double X, double Y)> points, double radius, bool closed = false)
+  public void AddHard(IReadOnlyList<(double X, double Y)> points, double radius, bool closed = false, string? what = null)
   {
     if (points.Count == 0) return;
     var s = points.Select(p => ToSheet(p.X, p.Y)).ToArray();
-    _hard.Add(new Hard(s, closed && s.Length >= 3, Math.Max(0, radius), BoundsOf(s, Math.Max(0, radius))));
+    _hard.Add(new Hard(s, closed && s.Length >= 3, Math.Max(0, radius), BoundsOf(s, Math.Max(0, radius)), what));
+  }
+
+  // ---------- C265: the obstacles as FlagSearch asks for them (no flags: the search keeps those itself) ----------
+
+  /// <summary>The first hard obstacle the box comes too close to (its name, "an obstacle" without one), null when the
+  /// box is free of them all.</summary>
+  internal string? HardHit(Box box)
+  {
+    foreach (var hd in _hard)
+      if (hd.Bounds.Touches(box) && HardDistance(hd, box) <= hd.Radius) return hd.What ?? "an obstacle";
+    return null;
+  }
+
+  /// <summary>The box lies inside the drawing area, at least clearance from its edge.</summary>
+  internal bool InsideBy(Box b, double clearance)
+  {
+    foreach (var c in b.Corners) if (!InPolygon(_drawing, c)) return false;
+    for (var i = 0; i < _drawing.Length; i++)
+      if (SegBox(_drawing[i], _drawing[(i + 1) % _drawing.Length], b) < clearance - 1e-12) return false;
+    return true;
+  }
+
+  /// <summary>The soft lines under the box: how many (a polyline counts once) and their length inside it.</summary>
+  internal (int Lines, double Length) SoftUnder(Box box)
+  {
+    var length = 0.0;
+    HashSet<int>? groups = null;
+    foreach (var s in _soft)
+    {
+      if (!s.Bounds.Touches(box)) continue;
+      if (Clip(s.A, s.B, box) is { } r && r.T1 >= r.T0)
+      {
+        length += (r.T1 - r.T0) * Len(s.A, s.B);
+        (groups ??= new HashSet<int>()).Add(s.Group);
+      }
+    }
+    return (groups?.Count ?? 0, length);
   }
 
   /// <summary>A reserved area for the soft score (Placerare.reservera), e.g. a pipe buffered by 0.35: overlapping it
@@ -274,7 +311,7 @@ public sealed class FlagPlacer
   // ---------- geometry ----------
 
   /// <summary>Liang-Barsky: the parameter range of segment a-b inside the closed box, or null.</summary>
-  private static (double T0, double T1)? Clip(Pt a, Pt b, Box box)
+  internal static (double T0, double T1)? Clip(Pt a, Pt b, Box box)
   {
     double t0 = 0, t1 = 1, dx = b.X - a.X, dy = b.Y - a.Y;
     bool Edge(double p, double q)
@@ -289,23 +326,23 @@ public sealed class FlagPlacer
     return null;
   }
 
-  private static double Len(Pt a, Pt b) => Math.Sqrt((b.X - a.X) * (b.X - a.X) + (b.Y - a.Y) * (b.Y - a.Y));
+  internal static double Len(Pt a, Pt b) => Math.Sqrt((b.X - a.X) * (b.X - a.X) + (b.Y - a.Y) * (b.Y - a.Y));
 
-  private static double PointBox(Pt p, Box b)
+  internal static double PointBox(Pt p, Box b)
   {
     var dx = Math.Max(Math.Max(b.MinX - p.X, 0), p.X - b.MaxX);
     var dy = Math.Max(Math.Max(b.MinY - p.Y, 0), p.Y - b.MaxY);
     return Math.Sqrt(dx * dx + dy * dy);
   }
 
-  private static double PointSeg(Pt p, Pt a, Pt b)
+  internal static double PointSeg(Pt p, Pt a, Pt b)
   {
     double dx = b.X - a.X, dy = b.Y - a.Y, l2 = dx * dx + dy * dy;
     var t = l2 < 1e-24 ? 0 : Math.Clamp(((p.X - a.X) * dx + (p.Y - a.Y) * dy) / l2, 0, 1);
     return Len(p, new Pt(a.X + t * dx, a.Y + t * dy));
   }
 
-  private static double SegBox(Pt a, Pt b, Box box)
+  internal static double SegBox(Pt a, Pt b, Box box)
   {
     if (Clip(a, b, box) != null) return 0;
     var d = Math.Min(PointBox(a, box), PointBox(b, box));
@@ -313,7 +350,7 @@ public sealed class FlagPlacer
     return d;
   }
 
-  private static bool InPolygon(Pt[] poly, Pt p)
+  internal static bool InPolygon(Pt[] poly, Pt p)
   {
     var inside = false;
     for (int i = 0, j = poly.Length - 1; i < poly.Length; j = i++)
@@ -402,7 +439,7 @@ public sealed class FlagPlacer
     return true;
   }
 
-  private static bool SegTouchesPoly(Pt a, Pt b, Pt[] poly, Box bounds)
+  internal static bool SegTouchesPoly(Pt a, Pt b, Pt[] poly, Box bounds)
   {
     if (!BoundsOf(new[] { a, b }).Touches(bounds)) return false;
     if (InPolygon(poly, a) || InPolygon(poly, b)) return true;
@@ -411,7 +448,7 @@ public sealed class FlagPlacer
     return false;
   }
 
-  private static bool SegSegTouch(Pt a, Pt b, Pt c, Pt d)
+  internal static bool SegSegTouch(Pt a, Pt b, Pt c, Pt d)
   {
     static double Cross(Pt o, Pt p, Pt q) => (p.X - o.X) * (q.Y - o.Y) - (p.Y - o.Y) * (q.X - o.X);
     double d1 = Cross(c, d, a), d2 = Cross(c, d, b), d3 = Cross(a, b, c), d4 = Cross(a, b, d);

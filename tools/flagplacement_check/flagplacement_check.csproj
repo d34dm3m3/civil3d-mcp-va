@@ -8,5 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../Civil3D-MCP-Plugin/FlagPlacementMath.cs" />
+    <Compile Include="../../Civil3D-MCP-Plugin/FlagPlacementRun.cs" />
+    <Compile Include="../../Civil3D-MCP-Plugin/FlagPlacementSearch.cs" />
   </ItemGroup>
 </Project>
