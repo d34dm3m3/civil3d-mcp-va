@@ -116,3 +116,5 @@ bridge.token
 *.kdbx
 tools/sheetmath_check/out/
 tools/flagplacement_check/out/
+tools/surveymath_check/out/
+tools/networknaming_check/out/

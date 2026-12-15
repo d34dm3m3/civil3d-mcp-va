@@ -24,12 +24,51 @@ public static class PlaceFlagsCommands
   private sealed record FlagItem(int Index, string Id, double X, double Y, string Text, List<(double X, double Y)> Extra, List<double>? Directions,
     string? Layer, (double X, double Y)? Fixed);
 
+  /// <summary>Attach: the side the text grows to from its text point (ML: to the right); Leaders: the leader lines as
+  /// drawn, each arrow, last vertex, landing's end (C262).</summary>
   private sealed record OldFlag(string Id, string Handle, bool Manual, string Reason, double TextX, double TextY, List<(double X, double Y)> Arrows,
-    string? Contents, JsonObject? Data, bool HasState, bool Locked);
+    string? Contents, JsonObject? Data, bool HasState, bool Locked, string Attach, List<List<(double X, double Y)>> Leaders);
 
+  /// <summary>Sizes: the texts' measured width, height and descent of the last line (model units) by their MText
+  /// contents; GapPerH and DoglegPerH: the landing gap and dogleg length addMLeader will draw with, in text heights;
+  /// LeftAttach and RightAttach: the style's text attachment for a leader from the left and from the right (C262).</summary>
   private sealed record Scene(List<(double X, double Y)> Area, double Rotation, double? Scale, string? ViewportHandle, List<OldFlag> Old,
     List<List<(double X, double Y)>> Soft, List<List<(double X, double Y)>> Pipes, List<(double X, double Y, double R)> Structures,
-    List<(List<(double X, double Y)> Pts, double R, bool Closed, string What)> Hard, Dictionary<string, int> Counts, List<string> Notes);
+    List<(List<(double X, double Y)> Pts, double R, bool Closed, string What)> Hard, Dictionary<string, int> Counts, List<string> Notes,
+    Dictionary<string, (double W, double H, double Descent)> Sizes, double GapPerH, double DoglegPerH, string? Style, string? LeftAttach, string? RightAttach);
+
+  private static string AsContents(string text) => text.Replace("\r\n", "\\P").Replace("\n", "\\P");
+
+  /// <summary>C262: a multileader's leader lines as drawn: arrow, last vertex and, with a landing, its end (the last
+  /// vertex moved the dogleg length along the dogleg direction).</summary>
+  private static List<List<(double X, double Y)>> LeaderLines(MLeader ml, Matrix3d xf)
+  {
+    var lines = new List<List<(double X, double Y)>>();
+    foreach (var li in ml.GetLeaderIndexes())
+    {
+      Vector3d? dogleg = null;
+      try
+      {
+        if (ml.EnableDogleg && ml.GetDoglegLength((int)li) is var dl && dl > 0 && ml.GetDogleg((int)li) is var dv && dv.Length > 1e-12) dogleg = dv.GetNormal() * dl;
+      }
+      catch (Autodesk.AutoCAD.Runtime.Exception) { }
+      foreach (var ln in ml.GetLeaderLineIndexes((int)li))
+      {
+        var a = ml.GetFirstVertex((int)ln).TransformBy(xf);
+        var pts = new List<(double X, double Y)> { (a.X, a.Y) };
+        try
+        {
+          var last = ml.GetLastVertex((int)ln);
+          var b = last.TransformBy(xf);
+          pts.Add((b.X, b.Y));
+          if (dogleg is { } d) { var e = (last + d).TransformBy(xf); pts.Add((e.X, e.Y)); }
+        }
+        catch (Autodesk.AutoCAD.Runtime.Exception) { var t = ml.TextLocation.TransformBy(xf); pts.Add((t.X, t.Y)); }
+        lines.Add(pts);
+      }
+    }
+    return lines;
+  }
 
   private static double Num(JsonNode? n, string what) =>
     n is JsonValue v && v.TryGetValue<double>(out var d) && double.IsFinite(d) ? d
@@ -52,9 +91,16 @@ public static class PlaceFlagsCommands
   /// | textHeightMm (paper, with layout or scale), obstacles?: {networks (["*"]), layerContains ([]: hard objects on
   /// layers containing any), includeXrefs (false), softLines (true: lines and polylines on visible layers count as
   /// lines under a box), texts (true: texts, mtexts and multileaders are hard), clearance (0.15 x h), structureClearance
-  /// (0.1 x h), textClearance (0.1 x h), reserve (0.35 x h)}, keepManual (true), eraseStale (true), manualText keep|update,
-  /// tolerance (0.05), layer ("NOT-FLAGGA"), frame (true), mask (true), arrowhead ("none"), drawOrderTop (true), margin
-  /// (1.0 x h, from the area's edge), inset (0: anchors inside the area shrunk by inset), dryRun?}.</summary>
+  /// (0.1 x h), textClearance (0.1 x h), reserve (0.35 x h), flagClearance (0.4 x h: least distance between two flags'
+  /// frames), leaderClearance (0.12 x h: least distance between a leader and another flag's frame)}, keepManual (true),
+  /// eraseStale (true), manualText keep|update, tolerance (0.05), layer ("NOT-FLAGGA"), frame (true), mask (true),
+  /// arrowhead ("none"), drawOrderTop (true), margin (1.0 x h, from the area's edge), inset (0: anchors inside the area
+  /// shrunk by inset), dryRun?}.
+  /// C262 (2026-12-08): the box that is tested is the frame that is drawn. Each text is measured as an MText in the
+  /// multileader style's text style (ActualWidth, ActualHeight), the frame's distance from the text and the landing's
+  /// length come from the style (LandingGap, DoglegLength, scaled as addMLeader scales them), a candidate is the
+  /// leader's last vertex, and the answer gives per flag (searched, fixed and hand-moved) attach, box (the frame's four
+  /// corners) and leader (arrow, last vertex, landing's end) in model coordinates, plus flagModel with the measures used.</summary>
   public static async Task<object?> PlaceFlagsAsync(JsonObject? parameters, CancellationToken cancellationToken)
   {
     var idPrefix = PluginRuntime.GetRequiredString(parameters, "idPrefix").Trim();
@@ -195,8 +241,67 @@ public static class PlaceFlagsCommands
           }
           catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException or FormatException) { }
         }
-        old.Add(new OldFlag(ex.Id[idPrefix.Length..], ex.Handle, manual && keepManual, reason, ml.TextLocation.X, ml.TextLocation.Y, arrows, contents, data, ex.HasState, ex.Locked));
+        old.Add(new OldFlag(ex.Id[idPrefix.Length..], ex.Handle, manual && keepManual, reason, ml.TextLocation.X, ml.TextLocation.Y, arrows, contents, data, ex.HasState, ex.Locked,
+          ml.TextAlignmentType == TextAlignmentType.RightAlignment ? "MR" : "ML", LeaderLines(ml, Matrix3d.Identity)));
       }
+
+      // ---- C262: the multileader style addMLeader draws with (the current one, else Standard): the landing gap (the
+      // frame's distance from the text) and the dogleg in text heights, and the texts' real size in its text style.
+      // Before, the width was taken as 0.68 x h per character and the height from the line count; the real width is
+      // 0.50-0.80 x h per character and accents and descenders add up to 0.6 x h to a line.
+      var counts0 = new Dictionary<string, int>();
+      var styleId = database.MLeaderstyle;
+      if (styleId.IsNull)
+      {
+        var styles = (DBDictionary)transaction.GetObject(database.MLeaderStyleDictionaryId, OpenMode.ForRead);
+        if (styles.Contains("Standard")) styleId = styles.GetAt("Standard");
+      }
+      double gapPerH = 0.4, doglegPerH = 1.0;
+      var textStyleId = ObjectId.Null;
+      string? styleName = null, leftAttach = null, rightAttach = null;
+      if (!styleId.IsNull && transaction.GetObject(styleId, OpenMode.ForRead) is MLeaderStyle mls)
+      {
+        styleName = mls.Name;
+        textStyleId = mls.TextStyleId;
+        var factor = mls.TextHeight > 0 ? h / mls.TextHeight : 1.0;
+        gapPerH = mls.LandingGap * factor / h;
+        doglegPerH = mls.DoglegLength * factor / h;
+        leftAttach = mls.GetTextAttachmentType(LeaderDirectionType.LeftLeader).ToString();
+        rightAttach = mls.GetTextAttachmentType(LeaderDirectionType.RightLeader).ToString();
+      }
+      var sizes = new Dictionary<string, (double W, double H, double Descent)>(StringComparer.Ordinal);
+      var unmeasured = new HashSet<string>(StringComparer.Ordinal);
+      string? measureError = null;
+      void Measure(string? text)
+      {
+        if (string.IsNullOrEmpty(text)) return;
+        var key = AsContents(text);
+        if (sizes.ContainsKey(key) || unmeasured.Contains(key)) return;
+        try
+        {
+          using var mt = new MText();
+          mt.SetDatabaseDefaults(database);
+          if (!textStyleId.IsNull) mt.TextStyleId = textStyleId;
+          mt.Contents = key;
+          mt.TextHeight = h;
+          mt.Attachment = AttachmentPoint.TopLeft;
+          mt.Location = Point3d.Origin;
+          double w = mt.ActualWidth, hh = mt.ActualHeight;
+          // the descent of the last line decides where the landing meets the text (FlagPlacer.LandingDrops)
+          double de;
+          try { de = mt.Descent; } catch (Autodesk.AutoCAD.Runtime.Exception) { de = double.NaN; }
+          if (!(de >= 0 && de <= hh)) de = double.NaN;
+          if (w > 0 && hh > 0 && double.IsFinite(w) && double.IsFinite(hh)) sizes[key] = (w, hh, de);
+          else unmeasured.Add(key);
+        }
+        catch (Autodesk.AutoCAD.Runtime.Exception ex) { unmeasured.Add(key); measureError = ex.Message; }
+      }
+      foreach (var it in items) Measure(it.Text);
+      foreach (var o in old.Where(o => o.Manual)) Measure(o.Contents);
+      if (unmeasured.Count > 0)
+        notes.Add($"{unmeasured.Count} text(s) could not be measured{(measureError == null ? "" : $" ({measureError})")}: their size is estimated from the character count");
+      counts0["textsMeasured"] = sizes.Count;
+      counts0["textsEstimated"] = unmeasured.Count;
       var oldHandles = old.Select(o => o.Handle).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
       // ---- networks: pipes (soft x 10, hard, reserved) and structure bodies (hard)
@@ -227,7 +332,7 @@ public static class PlaceFlagsCommands
       // ---- other objects: soft lines, hard objects on the given layers, texts
       var soft = new List<List<(double X, double Y)>>();
       var hard = new List<(List<(double X, double Y)> Pts, double R, bool Closed, string What)>();
-      var counts = new Dictionary<string, int> { ["networks"] = names.Count, ["pipes"] = pipes.Count, ["structures"] = structures.Count };
+      var counts = new Dictionary<string, int>(counts0) { ["networks"] = names.Count, ["pipes"] = pipes.Count, ["structures"] = structures.Count };
       bool HardLayer(string layer) => hardLayers.Any(s => layer.Contains(s, StringComparison.OrdinalIgnoreCase));
       var step = Math.Max(0.25 * h, 0.05);
       List<(double X, double Y)> Sample(Curve c, Matrix3d xf)
@@ -306,6 +411,9 @@ public static class PlaceFlagsCommands
                 break;
               case MLeader ml when texts || isHard:
               {
+                // C262: a framed multileader's frame lies the landing gap outside its text, and its leader runs to the
+                // last vertex and along the landing (before: the text's box alone, and the arrow to the text point)
+                var grow = textR + (ml.EnableFrameText ? Math.Max(0, ml.LandingGap) : 0);
                 if (ml.ContentType == ContentType.MTextContent)
                   using (var mt = ml.MText)
                   {
@@ -314,17 +422,11 @@ public static class PlaceFlagsCommands
                       var bp = mt.GetBoundingPoints();
                       var list = new List<(double X, double Y)>();
                       foreach (Point3d q in bp) { var t = q.TransformBy(xf); list.Add((t.X, t.Y)); }
-                      if (list.Count == 4) hard.Add((new() { list[2], list[3], list[1], list[0] }, textR, true, "mleader"));
+                      if (list.Count == 4) hard.Add((new() { list[2], list[3], list[1], list[0] }, grow, true, "mleader"));
                     }
                     catch (Exception) { hard.Add((Box(ext), textR, true, "mleader")); }
                   }
-                foreach (var li in ml.GetLeaderIndexes())
-                  foreach (var ln in ml.GetLeaderLineIndexes((int)li))
-                  {
-                    var a = ml.GetFirstVertex((int)ln).TransformBy(xf);
-                    var b = ml.TextLocation.TransformBy(xf);
-                    hard.Add((new() { (a.X, a.Y), (b.X, b.Y) }, textR, false, "leader"));
-                  }
+                foreach (var line in LeaderLines(ml, xf)) hard.Add((line, textR, false, "leader"));
                 counts["texts"] = counts.GetValueOrDefault("texts") + 1;
                 break;
               }
@@ -356,7 +458,7 @@ public static class PlaceFlagsCommands
         }
       }
       Collect((BlockTableRecord)transaction.GetObject(SymbolUtilityServices.GetBlockModelSpaceId(database), OpenMode.ForRead), Matrix3d.Identity, 0, "model");
-      return new Scene(area, rotation, scale, usedVp, old, soft, pipes, structures, hard, counts, notes);
+      return new Scene(area, rotation, scale, usedVp, old, soft, pipes, structures, hard, counts, notes, sizes, gapPerH, doglegPerH, styleName, leftAttach, rightAttach);
     });
 
     var hModel = hGiven ?? hMm!.Value * scene.Scale!.Value / 1000.0;
@@ -365,7 +467,32 @@ public static class PlaceFlagsCommands
     var inset = PluginRuntime.GetOptionalDouble(parameters, "inset") ?? 0.0;
 
     // ---- place
-    var placer = new FlagPlacer(scene.Rotation, scene.Area, margin);
+    // C262: the frame and the landing as addMLeader draws them (from the multileader style), and the least distances
+    // between two flags' frames and between a leader and another flag's frame
+    var flagGap = Scaled("flagClearance", 0.4);
+    var leaderGap = Scaled("leaderClearance", 0.12);
+    var placer = new FlagPlacer(scene.Rotation, scene.Area, margin)
+    {
+      FrameGap = scene.GapPerH, Dogleg = scene.DoglegPerH, FlagGap = Math.Max(0, flagGap) / hModel, LeaderGap = Math.Max(0, leaderGap) / hModel,
+    };
+    (double W, double H)? SizeOf(string? text) => text != null && scene.Sizes.TryGetValue(AsContents(text), out var sz) ? (sz.W, sz.H) : null;
+    // C262: the landing's height below the text's top by the style's attachment (measured for "bottom of top line" and
+    // "underline top line", the template's Ledningsflagga); another attachment or an unmeasured text: LandingDrop x h
+    double? DropFor(string? attach, (double Left, double Right) d) => attach switch
+    {
+      nameof(TextAttachmentType.AttachmentBottomOfTop) => d.Left,
+      nameof(TextAttachmentType.AttachmentBottomOfTopLine) => d.Right,
+      _ => null,
+    };
+    (double Left, double Right)? DropOf(string? text)
+    {
+      if (text == null || !scene.Sizes.TryGetValue(AsContents(text), out var sz) || double.IsNaN(sz.Descent)) return null;
+      var d = FlagPlacer.LandingDrops(hModel, sz.Descent);
+      var fallback = placer.LandingDrop * hModel;
+      return (DropFor(scene.LeftAttach, d) ?? fallback, DropFor(scene.RightAttach, d) ?? fallback);
+    }
+    var landingMeasured = DropFor(scene.LeftAttach, (0, 0)) != null && DropFor(scene.RightAttach, (0, 0)) != null;
+    static double[][] Rounded(FlagPlacer.Pt[] pts) => pts.Select(q => new[] { Math.Round(q.X, 4), Math.Round(q.Y, 4) }).ToArray();
     foreach (var pts in scene.Pipes)
     {
       placer.AddSoftLine(pts, FlagPlacer.NetworkWeight);
@@ -383,15 +510,23 @@ public static class PlaceFlagsCommands
       if (byId.TryGetValue(it.Id, out var o) && o.Manual)
       {
         var a = o.Arrows.Count > 0 ? o.Arrows[0] : (it.X, it.Y);
-        placer.AddPlacedFlag(a.Item1, a.Item2, o.TextX, o.TextY, o.Contents ?? it.Text, hModel);
+        // C262: the text it shows after this run, on the side it has in the drawing, with its leaders as drawn
+        var shown = manualText == "update" ? it.Text : o.Contents ?? it.Text;
+        var m = placer.AddPlacedFlag(a.Item1, a.Item2, o.TextX, o.TextY, shown, hModel, SizeOf(shown), o.Attach, o.Leaders, DropOf(shown));
         manualOut.Add(new Dictionary<string, object?>
         {
           ["id"] = it.Id, ["handle"] = o.Handle, ["text"] = new[] { Math.Round(o.TextX, 3), Math.Round(o.TextY, 3) }, ["reason"] = o.Reason,
-          ["textDiffers"] = !string.Equals(o.Contents, it.Text.Replace("\r\n", "\\P").Replace("\n", "\\P"), StringComparison.Ordinal),
+          ["textDiffers"] = !string.Equals(o.Contents, AsContents(it.Text), StringComparison.Ordinal),
+          ["attach"] = m.Attach, ["box"] = Rounded(m.BoxModel), ["leader"] = Rounded(m.LeaderModel), ["measured"] = SizeOf(shown) != null,
         });
       }
+    var fixedFlags = new Dictionary<string, (FlagPlacer.Pt[] BoxModel, FlagPlacer.Pt[] LeaderModel, string Attach)>(StringComparer.Ordinal);
     foreach (var it in items.Where(i => i.Fixed != null && !(byId.TryGetValue(i.Id, out var o) && o.Manual)))
-      placer.AddPlacedFlag(it.X, it.Y, it.Fixed!.Value.X, it.Fixed.Value.Y, it.Text, hModel);
+    {
+      var f = placer.AddPlacedFlag(it.X, it.Y, it.Fixed!.Value.X, it.Fixed.Value.Y, it.Text, hModel, SizeOf(it.Text), drop: DropOf(it.Text));
+      foreach (var q in it.Extra) placer.AddLeader(new[] { q, (f.LeaderModel[1].X, f.LeaderModel[1].Y), (f.LeaderModel[2].X, f.LeaderModel[2].Y) });
+      fixedFlags[it.Id] = f;
+    }
 
     var placed = new List<Dictionary<string, object?>>();
     var noFree = new List<string>();
@@ -430,22 +565,33 @@ public static class PlaceFlagsCommands
       if (it.Fixed is { } fx)
       {
         drawItems.Add(Item(it, it.X, it.Y, fx.X, fx.Y, it.Text, it.Extra, null));
-        placed.Add(new Dictionary<string, object?> { ["id"] = it.Id, ["anchor"] = new[] { it.X, it.Y }, ["text"] = new[] { fx.X, fx.Y }, ["fixed"] = true, ["free"] = null });
+        var ff = fixedFlags[it.Id];
+        placed.Add(new Dictionary<string, object?>
+        {
+          ["id"] = it.Id, ["anchor"] = new[] { it.X, it.Y }, ["text"] = new[] { fx.X, fx.Y }, ["fixed"] = true, ["free"] = null,
+          ["attach"] = ff.Attach, ["box"] = Rounded(ff.BoxModel), ["leader"] = Rounded(ff.LeaderModel), ["measured"] = SizeOf(it.Text) != null,
+        });
         continue;
       }
       if (!placer.InsideArea(it.X, it.Y, inset)) { outside.Add(it.Id); continue; }
-      var p = placer.Place(it.X, it.Y, it.Text, hModel, it.Directions);
+      var p = placer.Place(it.X, it.Y, it.Text, hModel, it.Directions, size: SizeOf(it.Text), drop: DropOf(it.Text));
+      foreach (var q in it.Extra) placer.AddLeader(new[] { q, (p.LeaderModel[1].X, p.LeaderModel[1].Y), (p.LeaderModel[2].X, p.LeaderModel[2].Y) });
       var (txr, tyr) = (Math.Round(p.TextX, 4), Math.Round(p.TextY, 4));
       drawItems.Add(Item(it, it.X, it.Y, txr, tyr, it.Text, it.Extra, null));
       if (!p.Free) noFree.Add(it.Id);
+      // C262: box = the frame's corners and leader = arrow, last vertex, landing's end (model), so a script can check
+      // the placement against the plot; measured = the text's size was measured (false: estimated)
       placed.Add(new Dictionary<string, object?>
       {
         ["id"] = it.Id, ["anchor"] = new[] { it.X, it.Y }, ["text"] = new[] { txr, tyr }, ["free"] = p.Free, ["score"] = Math.Round(p.Score, 3),
         ["attach"] = p.Attach, ["distance"] = Math.Round(p.Distance, 3), ["angleDeg"] = p.AngleDeg, ["candidates"] = p.Candidates,
+        ["box"] = Rounded(p.BoxModel), ["leader"] = Rounded(p.LeaderModel), ["measured"] = SizeOf(it.Text) != null,
       });
     }
 
     var warnings = new List<string>(scene.Notes);
+    if (!landingMeasured)
+      warnings.Add($"multileader style '{scene.Style}' attaches the text as {scene.LeftAttach} / {scene.RightAttach}: the landing's height is known only for AttachmentBottomOfTop and AttachmentBottomOfTopLine and is taken as {placer.LandingDrop.ToString(CultureInfo.InvariantCulture)} text heights below the text's top");
     var replace = eraseStale;
     if (eraseStale && drawItems.Count == 0 && scene.Old.Count > 0)
     {
@@ -458,6 +604,13 @@ public static class PlaceFlagsCommands
       ["area"] = scene.Area.Select(q => new[] { Math.Round(q.X, 3), Math.Round(q.Y, 3) }).ToList(), ["twist"] = Math.Round(-scene.Rotation, 6), ["textRotation"] = Math.Round(scene.Rotation, 6),
       ["scale"] = scene.Scale, ["textHeight"] = Math.Round(hModel, 4), ["placed"] = placed, ["manual"] = manualOut, ["noFreeSpot"] = noFree, ["skippedOutside"] = outside,
       ["obstacles"] = scene.Counts, ["warnings"] = warnings,
+      ["flagModel"] = new Dictionary<string, object?>
+      {
+        ["style"] = scene.Style, ["frameGap"] = Math.Round(placer.FrameGap * hModel, 4), ["dogleg"] = Math.Round(placer.Dogleg * hModel, 4),
+        ["landingDrop"] = landingMeasured ? "measured" : Math.Round(placer.LandingDrop * hModel, 4), ["attachmentLeft"] = scene.LeftAttach, ["attachmentRight"] = scene.RightAttach,
+        ["flagClearance"] = Math.Round(placer.FlagGap * hModel, 4),
+        ["leaderClearance"] = Math.Round(placer.LeaderGap * hModel, 4),
+      },
       ["counts"] = new Dictionary<string, int> { ["placed"] = placed.Count, ["manual"] = manualOut.Count, ["noFreeSpot"] = noFree.Count, ["skippedOutside"] = outside.Count },
     };
     if (dryRun)

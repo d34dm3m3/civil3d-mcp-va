@@ -70,6 +70,23 @@ internal static class FileBoundary
   }
 
   /// <summary>
+  /// C242: a folder to read from (Emlid's shapefile export is a folder named like a .shp): inside the import or the
+  /// export roots, on a local disk, existing. OBJECT_NOT_FOUND when it is not a folder.
+  /// </summary>
+  public static string ResolveLocalReadDirectory(string rawPath)
+  {
+    var roots = ImportRoots.Value.Concat(ExportRoots.Value).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    var path = ResolvePath(rawPath, roots, "source", Array.Empty<string>()).TrimEnd('\\', '/');
+    RequireLocalDisk(path);
+    if (!Directory.Exists(path))
+    {
+      throw new JsonRpcDispatchException("CIVIL3D.OBJECT_NOT_FOUND", $"Folder was not found: {path}");
+    }
+
+    return path;
+  }
+
+  /// <summary>
   /// C94 review: whether two existing paths are the same file (volume and file index), so a short 8.3 name or a hard
   /// link to the source is not taken for another file; false when either cannot be opened.
   /// </summary>

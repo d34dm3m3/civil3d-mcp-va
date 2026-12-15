@@ -247,6 +247,7 @@ internal static class RulesProfile
     "moveNetworkNode", "offsetPipeRun", "resolveCrossings",   // C231-C233
     "tracePipeChain", "applyChainProfile", "buildDetailSheet",   // C237-C239
     "buildPlanProfileSheet", "placeFlags",   // C240-C241
+    "importSurveyPoints", "surveyStructures", "ensureSurveyLabelStyles", "syncDescriptionKeys",   // C248-C251
   };
 
   /// <summary>Whether a call asks for profile defaults: profile: true, or kommun given (unless profile: false).</summary>
@@ -282,6 +283,26 @@ internal static class RulesProfile
       }
       target[key] = value.DeepClone();
       var fromKommun = _loaded.Overlay != null && At(_loaded.Overlay, rule) != null;
+      Used.Add(new Dictionary<string, object?>
+      {
+        ["param"] = param, ["value"] = value.DeepClone(), ["rule"] = rule,
+        ["source"] = fromKommun ? "kommuner." + _loaded.Kommun : "bas",
+      });
+    }
+
+    /// <summary>C248: sets target[key] to a value derived from a profile section (the survey code table) when the
+    /// caller left it out; section is the dotted path the value comes from.</summary>
+    internal void FillDerived(JsonObject target, string key, string param, string rule, string section, Func<JsonNode?> make)
+    {
+      if (target.ContainsKey(key) && target[key] != null) return;
+      var value = make();
+      if (value == null)
+      {
+        if (!Missing.Contains(rule)) Missing.Add(rule);
+        return;
+      }
+      target[key] = value;
+      var fromKommun = _loaded.Overlay != null && At(_loaded.Overlay, section) != null;
       Used.Add(new Dictionary<string, object?>
       {
         ["param"] = param, ["value"] = value.DeepClone(), ["rule"] = rule,
@@ -417,6 +438,67 @@ internal static class RulesProfile
         // C241: the flag's text height on paper and its layer (proposed keys blad.flagga.*)
         if (p["textHeight"] == null) f.Fill(p, "textHeightMm", "textHeightMm", "blad.flagga.texthojdMm");
         break;
+      case "importSurveyPoints":
+      case "surveyStructures":
+      case "ensureSurveyLabelStyles":
+      case "syncDescriptionKeys":
+      {
+        // C248: the survey code table (bas.inmatning): codes, measurement words, layers with colour and on/off, the
+        // coloured label style copies, description keys
+        if (f.Value("inmatning") is not JsonObject inm)
+        {
+          f.Missing.Add("inmatning");
+          break;
+        }
+        const string S = "inmatning";
+        void Grouping()
+        {
+          var words = SurveyCodeTable.Words(inm);
+          foreach (var (role, key) in new[] { ("invert", "invertWords"), ("bottom", "bottomWords"), ("rim", "rimWords"), ("crown", "crownWords"), ("ground", "groundWords") })
+            if (words.TryGetValue(role, out var list) && list.Count > 0)
+              f.FillDerived(p, key, key, "inmatning.matstorheter", S, () => new JsonArray(list.Select(w => (JsonNode?)JsonValue.Create(w)).ToArray()));
+          f.FillDerived(p, "codes", "codes", "inmatning.koder", S, () => SurveyCodeTable.Codes(inm) is { Count: > 0 } c ? c : null);
+          f.FillDerived(p, "categories", "categories", "inmatning.objekttyper", S, () => SurveyCodeTable.Categories(inm) is { Count: > 0 } c ? c : null);
+        }
+        void Styles()
+        {
+          f.FillDerived(p, "labelStyleCopies", "labelStyleCopies", "inmatning.etikettstil + inmatning.system", S, () => SurveyCodeTable.LabelStyleCopies(inm) is { Count: > 0 } c ? c : null);
+          f.FillDerived(p, "layers", "layers", "inmatning.system + inmatning.matstorheter", S, () => SurveyCodeTable.Layers(inm) is { Count: > 0 } l ? l : null);
+        }
+        switch (method)
+        {
+          case "importSurveyPoints":
+            if (p["startNumber"] == null) f.Fill(p, "numberOffset", "numberOffset", "inmatning.nummerForskjutning");
+            if (!p.ContainsKey("group")) f.Fill(p, "groupTemplate", "groupTemplate", "inmatning.gruppnamnMall");
+            f.Fill(p, "expectVertical", "expectVertical", "inmatning.hojdsystem");
+            f.Fill(p, "pointStyle", "pointStyle", "inmatning.punktstil");
+            f.Fill(p, "layer", "layer", "inmatning.ovrigt.lager");
+            if (p["styleByPrefix"] == null && p["layerByPrefix"] == null)
+              f.FillDerived(p, "styleByPrefix", "styleByPrefix", "inmatning.koder + inmatning.system + inmatning.matstorheter", S, () => SurveyCodeTable.StyleByPrefix(inm) is { Count: > 0 } r ? r : null);
+            Styles();
+            f.FillDerived(p, "checks", "checks", "inmatning.kontroll", S, () => At(inm, "kontroll") is JsonObject k
+              ? new JsonObject { ["duplicateM"] = k["dubblettM"]?.DeepClone(), ["maxRmsZ"] = k["maxHojdRmsM"]?.DeepClone() }
+              : null);
+            Grouping();
+            break;
+          case "surveyStructures":
+            Grouping();
+            break;
+          case "ensureSurveyLabelStyles":
+            Styles();
+            break;
+          case "syncDescriptionKeys":
+          {
+            var caseMode = PluginRuntime.GetOptionalString(p, "caseMode") ?? "anycase";
+            if (!p.ContainsKey("caseMode")) p["caseMode"] = caseMode;
+            f.FillDerived(p, "keys", "keys", "inmatning.koder + inmatning.system + inmatning.punktstil", S, () => SurveyCodeTable.DescriptionKeys(inm, caseMode) is { Count: > 0 } k ? k : null);
+            f.Fill(p, "name", "name", "inmatning.beskrivningsnycklar.namn");
+            Styles();
+            break;
+          }
+        }
+        break;
+      }
       case "syncPipeNetwork":
         // C224: falls through structures when the spec grades from outlets; pressure polylines at the profile's depth
         if (p["outlets"] is JsonArray { Count: > 0 })

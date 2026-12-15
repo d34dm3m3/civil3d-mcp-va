@@ -15,6 +15,10 @@ namespace Civil3DMcpPlugin;
 /// C226: locked parts are left as they are.</summary>
 public static partial class PipeNetworkCommands
 {
+  /// <summary>C261: an existing pipe whose grade differs from the wanted one by more than this (0.002 promille) is
+  /// updated, also when both ends lie within the 0.5 mm height tolerance.</summary>
+  const double SyncGradeTolerance = 2e-6;
+
   // ---------- C191 syncPipeNetwork ----------
 
   private sealed record SyncStructure(string Name, string PartName, double? Dia, double X, double Y, double? Rim, double? Sump);
@@ -37,6 +41,9 @@ public static partial class PipeNetworkCommands
   /// invert|centered|crown or crownToCrown (profile: sjalvfall.hjassaMotHjassa); see ExpandSpec and ApplyHeightRules. The
   /// answer adds heights {nodes, pipes} (computed ones), polylines, inserted, branches, warnings.
   /// C226: locked parts (setPartLock) are not changed or deleted; they are listed under locked with what would change.
+  /// C256: in a network with parts the polylines' nodes and pipes keep the drawing's names (by place, by their place in
+  /// the line, pipes by their end structures); new parts get free names (NameLineParts). The answer adds renamed and
+  /// naming {mode, kept, moved, split, merged, new}.
   /// Use case: in three projects every change erased and rebuilt whole networks, so styles, labels,
   /// profile parts and hand edits were lost and the whole chain had to be rerun.</summary>
   public static Task<object?> SyncPipeNetworkAsync(JsonObject? parameters)
@@ -62,13 +69,32 @@ public static partial class PipeNetworkCommands
       var surface = givenSurface ?? (network == null ? null : NetworkSurface(network, transaction));
 
       // C224: the spec expanded and its heights computed before anything is written
-      var exS = network == null ? new Dictionary<string, Structure>(StringComparer.OrdinalIgnoreCase)
-        : network.GetStructureIds().Cast<ObjectId>().Select(id => CivilObjectUtils.GetRequiredObject<Structure>(transaction, id, OpenMode.ForRead))
-          .GroupBy(s => s.Name ?? "", StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-      var exP = network == null ? new Dictionary<string, Pipe>(StringComparer.OrdinalIgnoreCase)
-        : network.GetPipeIds().Cast<ObjectId>().Select(id => CivilObjectUtils.GetRequiredObject<Pipe>(transaction, id, OpenMode.ForRead))
-          .GroupBy(p => p.Name ?? "", StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-      ExpandSpec(spec, n => exS.TryGetValue(n, out var s) ? (s.Location.X, s.Location.Y) : null);
+      var allS = network == null ? new List<Structure>()
+        : network.GetStructureIds().Cast<ObjectId>().Select(id => CivilObjectUtils.GetRequiredObject<Structure>(transaction, id, OpenMode.ForRead)).ToList();
+      var allP = network == null ? new List<Pipe>()
+        : network.GetPipeIds().Cast<ObjectId>().Select(id => CivilObjectUtils.GetRequiredObject<Pipe>(transaction, id, OpenMode.ForRead)).ToList();
+      var exS = allS.GroupBy(s => s.Name ?? "", StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+      var exP = allP.GroupBy(p => p.Name ?? "", StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+      // C256: the polylines' parts keep the drawing's names (matched by place and by their end structures)
+      var exNet = new ExistingNetwork();
+      var nameById = new Dictionary<ObjectId, string>();
+      foreach (var s in allS)
+      {
+        exNet.Structures.Add(new ExistingStructure(s.Name ?? "", s.Location.X, s.Location.Y, s.PartFamilyName ?? ""));
+        nameById[s.ObjectId] = s.Name ?? "";
+      }
+      foreach (var p in allP)
+        exNet.Pipes.Add(new ExistingPipe(p.Name ?? "", nameById.GetValueOrDefault(p.StartStructureId), nameById.GetValueOrDefault(p.EndStructureId)));
+      ExpandSpec(spec, exNet);
+      // a locked structure is not renamed: the spec keeps its drawing name (C226)
+      foreach (var (from, to) in spec.Renames.ToList())
+        if (exS.TryGetValue(from, out var rs) && IsLocked(rs) && spec.Structures.FirstOrDefault(s => string.Equals(s.Name, to, StringComparison.OrdinalIgnoreCase)) is { } rn)
+        {
+          RenameInSpec(spec, rn, from);
+          spec.Renames.Remove(from);
+          spec.Renamed.RemoveAll(r => string.Equals(r["from"] as string, from, StringComparison.OrdinalIgnoreCase));
+          spec.Warnings.Add($"Structure '{from}' is locked and keeps its name; the spec names it '{to}'.");
+        }
       var innerCache = new Dictionary<string, double>();
       double Inner(SpecPipe p)
       {
@@ -101,7 +127,12 @@ public static partial class PipeNetworkCommands
       {
         if (heights.Nodes.Count > 0 || heights.Pipes.Count > 0)
           a["heights"] = new Dictionary<string, object?> { ["nodes"] = heights.Nodes, ["pipes"] = heights.Pipes };
-        if (spec.Lines.Count > 0) a["polylines"] = spec.LineReport;
+        if (spec.Lines.Count > 0)
+        {
+          a["polylines"] = spec.LineReport;
+          a["renamed"] = spec.Renamed;
+          a["naming"] = spec.Naming;
+        }
         if (spec.Inserted.Count > 0) a["inserted"] = spec.Inserted;
         if (spec.Branches.Count > 0) a["branches"] = spec.Branches;
         if (spec.Warnings.Count > 0) a["warnings"] = spec.Warnings;
@@ -118,7 +149,7 @@ public static partial class PipeNetworkCommands
         createdNetwork = true;
       }
       if (givenSurface != null && !dryRun && ReferenceSurfaceOrNull(network) != givenSurface.ObjectId) network.ReferenceSurfaceId = givenSurface.ObjectId;
-      var core = SyncCore(network, transaction, surface, sIn, pIn, deleteMissing ? (_ => true) : null, dryRun);
+      var core = SyncCore(network, transaction, surface, sIn, pIn, deleteMissing ? (_ => true) : null, dryRun, spec.Renames);
       var (created, updated, unchanged, deleted, syncedPipes) = (core.Created, core.Updated, core.Unchanged, core.Deleted, core.Synced);
       List<Dictionary<string, object?>>? trimmed = null;
       if (trim != null && !dryRun)
@@ -142,9 +173,10 @@ public static partial class PipeNetworkCommands
     List<string> Deleted, List<Pipe> Synced, List<Dictionary<string, object?>> Locked);
   /// <summary>C191 core, shared with C192: brings the named parts of a network to the given state. deleteScope: parts not
   /// given whose name it accepts are erased (null: nothing erased). C226: locked parts are compared but not changed,
-  /// not reconnected and not erased; they are reported under Locked.</summary>
+  /// not reconnected and not erased; they are reported under Locked. C256 renames (drawing name -> spec name): an
+  /// unlocked structure takes the new name before the matching (updated with "name").</summary>
   private static SyncResult SyncCore(Network network, Transaction transaction, CivilSurface? surface, List<SyncStructure> sIn,
-    List<SyncPipe> pIn, Func<string, bool>? deleteScope, bool dryRun)
+    List<SyncPipe> pIn, Func<string, bool>? deleteScope, bool dryRun, IReadOnlyDictionary<string, string>? renames = null)
   {
     var sNames = new HashSet<string>(sIn.Select(s => s.Name), StringComparer.OrdinalIgnoreCase);
       var mode = dryRun ? OpenMode.ForRead : OpenMode.ForWrite;
@@ -158,6 +190,15 @@ public static partial class PipeNetworkCommands
       {
         foreach (var k in exS.Keys.ToList()) if (!lockedIds.Contains(exS[k].ObjectId)) exS[k] = CivilObjectUtils.GetRequiredObject<Structure>(transaction, exS[k].ObjectId, mode);
         foreach (var k in exP.Keys.ToList()) if (!lockedIds.Contains(exP[k].ObjectId)) exP[k] = CivilObjectUtils.GetRequiredObject<Pipe>(transaction, exP[k].ObjectId, mode);
+      }
+      var renamedTo = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      foreach (var (from, to) in renames ?? new Dictionary<string, string>())
+      {
+        if (!exS.TryGetValue(from, out var rs) || exS.ContainsKey(to) || lockedIds.Contains(rs.ObjectId)) continue;
+        if (!dryRun) rs.Name = to;
+        exS.Remove(from);
+        exS[to] = rs;
+        renamedTo.Add(to);
       }
       foreach (var p in pIn)
         foreach (var sn in new[] { p.StartStructure, p.EndStructure })
@@ -190,6 +231,7 @@ public static partial class PipeNetworkCommands
           var isLocked = lockedIds.Contains(st.ObjectId);
           var write = !dryRun && !isLocked;
           var what = new List<string>();
+          if (renamedTo.Contains(s.Name)) what.Add("name");
           var famSize = !string.Equals(st.PartFamilyName, s.PartName, StringComparison.OrdinalIgnoreCase)
             || (s.Dia != null && Math.Abs(st.InnerDiameterOrWidth * 1000 - s.Dia.Value) > 0.5 && Math.Abs(GetOuter(st) * 1000 - s.Dia.Value) > 0.5);
           if (famSize) { what.Add("part"); if (write) st.SwapPartFamilyAndSize(part.FamilyId, part.SizeId); }
@@ -285,14 +327,31 @@ public static partial class PipeNetworkCommands
           var allowed = st == null ? 0.0005 : st.InnerDiameterOrWidth / 2 + 0.002;
           return perp > 0.001 || Math.Abs(now.Z - zExp) > 0.0005 || n2.GetDistanceTo(new Point2d(want.X, want.Y)) > allowed;
         }
+        // C261: the grade itself is compared as well. Both ends of a short pipe can lie within 0.5 mm of the wanted line
+        // while the grade differs in the second decimal of a promille (a locked stub moved 0.1 mm to an even grade,
+        // 20.23 -> 20.20, stayed "unchanged"); grades are labelled with two decimals. 0.002 promille is far above what
+        // trimming along the line leaves (about 1e-9).
+        bool GradeOff()
+        {
+          var lenNow = new Point2d(pipe.StartPoint.X, pipe.StartPoint.Y).GetDistanceTo(new Point2d(pipe.EndPoint.X, pipe.EndPoint.Y));
+          var lenWant = new Point2d(s1.X, s1.Y).GetDistanceTo(new Point2d(e1.X, e1.Y));
+          if (lenNow < 1e-6 || lenWant < 1e-6) return false;
+          return Math.Abs((pipe.EndPoint.Z - pipe.StartPoint.Z) / lenNow - (e1.Z - s1.Z) / lenWant) > SyncGradeTolerance;
+        }
         var isNew = !exP.ContainsKey(p.Name);
-        var geomOff = isNew || what.Count > 0 || Off(pipe.StartPoint, s1, ss) || Off(pipe.EndPoint, e1, es);
-        if (!isNew && geomOff && !what.Contains("startStructure") && !what.Contains("endStructure") && !what.Contains("part")) what.Add("geometry");
+        var gradeOff = !isNew && GradeOff();
+        var geomOff = isNew || what.Count > 0 || Off(pipe.StartPoint, s1, ss) || Off(pipe.EndPoint, e1, es) || gradeOff;
+        if (!isNew && geomOff && !what.Contains("startStructure") && !what.Contains("endStructure") && !what.Contains("part")) what.Add(gradeOff && what.Count == 0 && !Off(pipe.StartPoint, s1, ss) && !Off(pipe.EndPoint, e1, es) ? "grade" : "geometry");
         if (write && geomOff)
         {
           // ends after connecting: ConnectToStructure(force) may move them (C176)
           if (pipe.StartPoint.DistanceTo(s1) > 1e-6) pipe.StartPoint = s1;
           if (pipe.EndPoint.DistanceTo(e1) > 1e-6) pipe.EndPoint = e1;
+          // C263: an end put back off the structure's own point is dropped by Civil when the structure has no body
+          // (a valve whose place in the drawing is 0.1 mm from the spec's point, less than the 1 mm that moves it):
+          // the end is connected again and kept at the structure's point
+          HoldSyncedEnd(pipe, ConnectorPositionType.Start, ss, s1);
+          HoldSyncedEnd(pipe, ConnectorPositionType.End, es, e1);
           syncedPipes.Add(pipe);
         }
         if (exP.ContainsKey(p.Name))
@@ -338,6 +397,28 @@ public static partial class PipeNetworkCommands
       }
 
     return new SyncResult(created, updated, unchanged, deleted, syncedPipes, locked);
+  }
+
+  /// <summary>C263 (2026-12-09): after SyncCore has set a pipe end, the end is checked against the structure it was
+  /// connected to. Civil drops the connection of an end that is moved off the point of a structure without a body
+  /// (Ventil, Brytpunkt): the spec's point and the structure's place in the drawing may differ by up to 1 mm, since a
+  /// structure is only moved when it is more than 1 mm off. A dropped end is connected again and put at the structure's
+  /// own point (at the wanted elevation); farther off than 1 mm (a locked structure) at the wanted point, shortened
+  /// toward the centre until the connection holds (HoldConnection, C257). An end that cannot be held stops the sync.
+  /// Use case (2026-12-09): a valve lay 0.1 mm from its point in the spec after the line it sits on was
+  /// changed; the pipes created on both sides got no end structure, the valve had no pipes, and since the C256 names go
+  /// by the end structures every later sync deleted the two pipes and created them again under new names.</summary>
+  private static void HoldSyncedEnd(Pipe pipe, ConnectorPositionType pos, Structure? st, Point3d want)
+  {
+    if (st == null) return;
+    if ((pos == ConnectorPositionType.Start ? pipe.StartStructureId : pipe.EndStructureId) == st.ObjectId) return;
+    var c = new Point2d(st.Location.X, st.Location.Y);
+    var w = new Point2d(want.X, want.Y);
+    var d = c.GetDistanceTo(w);
+    var r = HoldConnection(pipe, pos, st.ObjectId, c, d > 1e-9 ? (w - c) / d : new Vector2d(1, 0), d <= 0.001 ? 0 : d, _ => want.Z);
+    if (double.IsNaN(r))
+      throw new JsonRpcDispatchException("CIVIL3D.OPERATION_FAILED",
+        $"Pipe '{pipe.Name}': the {(pos == ConnectorPositionType.Start ? "start" : "end")} could not be kept connected to '{st.Name}'. Nothing was changed.");
   }
 
   // ---------- C192 addServiceConnection ----------

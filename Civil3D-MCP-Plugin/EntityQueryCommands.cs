@@ -328,17 +328,49 @@ public static class EntityQueryCommands
       d["contents"] = mtext?.Contents;
       // C117: the background mask (none, mask = background colour, or the ACI fill colour)
       d["mask"] = mtext == null || !mtext.BackgroundFill ? null : mtext.UseBackgroundColor ? "mask" : mtext.BackgroundFillColor.ColorIndex.ToString();
+      // C262: the text as it is drawn (position is its top corner on the leader's side): the real width and height,
+      // the four corners (top left, top right, bottom left, bottom right) and the mask's border, so a script can
+      // work out the frame (the text grown by landingGap) instead of estimating it from the character count.
+      if (mtext != null)
+        try
+        {
+          d["textSize"] = new[] { Math.Round(mtext.ActualWidth, 4), Math.Round(mtext.ActualHeight, 4) };
+          var corners = new List<double[]>();
+          foreach (Autodesk.AutoCAD.Geometry.Point3d q in mtext.GetBoundingPoints()) corners.Add(P(q));
+          d["textBox"] = corners;
+          d["maskBorder"] = mtext.BackgroundFill ? Math.Round((mtext.BackgroundScaleFactor - 1.0) * ml.TextHeight, 4) : null;
+          d["textAscent"] = Math.Round(mtext.Ascent, 4);
+          d["textDescent"] = Math.Round(mtext.Descent, 4);
+        }
+        catch (Autodesk.AutoCAD.Runtime.Exception) { }
+      try
+      {
+        d["textAttachmentLeft"] = ml.GetTextAttachmentType(LeaderDirectionType.LeftLeader).ToString();
+        d["textAttachmentRight"] = ml.GetTextAttachmentType(LeaderDirectionType.RightLeader).ToString();
+      }
+      catch (Autodesk.AutoCAD.Runtime.Exception) { }
     }
 
     var arrows = new List<double[]>();
+    var landings = new List<double[]>();
     foreach (var leaderIndex in ml.GetLeaderIndexes())
     {
       foreach (var lineIndex in ml.GetLeaderLineIndexes((int)leaderIndex))
+      {
         arrows.Add(P(ml.GetFirstVertex((int)lineIndex)));
+        try { landings.Add(P(ml.GetLastVertex((int)lineIndex))); } catch (Autodesk.AutoCAD.Runtime.Exception) { }
+      }
     }
 
     d["arrowPoints"] = arrows;
     d["textHeight"] = Math.Round(ml.TextHeight, 4);
+    // C262: where the leader lines end (the landing starts there and runs doglegLength to the frame), the frame's
+    // distance from the text (landingGap) and the side the leader meets the text on.
+    d["landingPoints"] = landings;
+    d["landingGap"] = Math.Round(ml.LandingGap, 4);
+    d["doglegLength"] = ml.EnableDogleg ? Math.Round(ml.DoglegLength, 4) : null;
+    d["frame"] = ml.EnableFrameText;
+    d["attachment"] = ml.TextAlignmentType == TextAlignmentType.RightAlignment ? "right" : "left";
   }
 
   /// <summary>Moves model space entities, given by handle, to a layer (created when asked). All handles are

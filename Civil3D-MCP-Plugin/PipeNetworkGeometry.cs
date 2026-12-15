@@ -51,22 +51,64 @@ public static partial class PipeNetworkCommands
       var s1 = new Point3d(sXY.X, sXY.Y, Z(sXY));
       var e1 = new Point3d(eXY.X, eXY.Y, Z(eXY));
       var moved = Math.Max(s1.DistanceTo(s0), e1.DistanceTo(e0));
+      double rsUsed = rs, reUsed = re;
       if (!dryRun && moved > 1e-6)
       {
         if (!pipe.IsWriteEnabled) pipe.UpgradeOpen();
+        var sid = pipe.StartStructureId;
+        var eid = pipe.EndStructureId;
         pipe.StartPoint = s1;
         pipe.EndPoint = e1;
+        // C257: Civil may drop the connection when a connected end is moved to the wall (see HoldConnection)
+        for (var pass = 0; pass < 2; pass++)
+        {
+          if (ss != null && rs > 0) rsUsed = HoldConnection(pipe, ConnectorPositionType.Start, sid, a, u, double.IsNaN(rsUsed) ? rs : rsUsed, Z);
+          if (es != null && re > 0) reUsed = HoldConnection(pipe, ConnectorPositionType.End, eid, b, -u, double.IsNaN(reUsed) ? re : reUsed, Z);
+          if ((ss == null || pipe.StartStructureId == sid) && (es == null || pipe.EndStructureId == eid)) break;
+        }
       }
-      result.Add(new Dictionary<string, object?>
+      var entry = new Dictionary<string, object?>
       {
         ["name"] = pipe.Name,
-        ["startStructure"] = ss?.Name, ["startRadius"] = Math.Round(rs, 3),
-        ["endStructure"] = es?.Name, ["endRadius"] = Math.Round(re, 3),
+        ["startStructure"] = ss?.Name, ["startRadius"] = Math.Round(double.IsNaN(rsUsed) ? rs : rsUsed, 3),
+        ["endStructure"] = es?.Name, ["endRadius"] = Math.Round(double.IsNaN(reUsed) ? re : reUsed, 3),
         ["length2d"] = new[] { Math.Round(new Point2d(s0.X, s0.Y).GetDistanceTo(new Point2d(e0.X, e0.Y)), 3), Math.Round(sXY.GetDistanceTo(eXY), 3) },
         ["moved"] = Math.Round(moved, 4),
-      });
+      };
+      // C257: a shorter trim than wanted, or a connection Civil would not keep, is reported
+      if (!double.IsNaN(rsUsed) && Math.Abs(rsUsed - rs) > 1e-6) entry["startRadiusWanted"] = Math.Round(rs, 3);
+      if (!double.IsNaN(reUsed) && Math.Abs(reUsed - re) > 1e-6) entry["endRadiusWanted"] = Math.Round(re, 3);
+      var lost = new List<string>();
+      if (double.IsNaN(rsUsed)) lost.Add("start");
+      if (double.IsNaN(reUsed)) lost.Add("end");
+      if (lost.Count > 0) entry["connectionLost"] = lost;
+      result.Add(entry);
     }
     return result;
+  }
+
+  /// <summary>C257: keeps a pipe end connected to its structure after the end was moved toward the wall. Civil drops the
+  /// connection of some ends moved inside the structure (live 2026-11-30, a treatment plant project: syncPipeNetwork left two Nedstigningsbrunn
+  /// 1500 and four Nedstigningsbrunn 1000 without pipes; test networks: NB 1500 kept the pipe trimmed to 0,395
+  /// and 0,48 but not 0,50-0,745, NB 1000 kept the start end at 0,45-0,495 but dropped the end end, NB 1200 dropped both at
+  /// 0,595; never at the centre). The rule behind it was not found, so each end is checked: when it is no longer connected it
+  /// is connected again (force) and put back at the wanted radius; when that does not hold the radius is shortened in tenths
+  /// toward the centre, where the connection always holds. Answer: the radius used, NaN when no radius held (not seen).</summary>
+  private static double HoldConnection(Pipe pipe, ConnectorPositionType pos, ObjectId structureId, Point2d centre, Vector2d inward,
+    double radius, Func<Point2d, double> z)
+  {
+    bool On() => (pos == ConnectorPositionType.Start ? pipe.StartStructureId : pipe.EndStructureId) == structureId;
+    if (structureId.IsNull || On()) return radius;
+    foreach (var f in new[] { 1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.0 })
+    {
+      var q = centre + inward * (radius * f);
+      var p = new Point3d(q.X, q.Y, z(q));
+      try { pipe.ConnectToStructure(pos, structureId, force: true); }
+      catch (Autodesk.AutoCAD.Runtime.Exception) { continue; }
+      if (pos == ConnectorPositionType.Start) pipe.StartPoint = p; else pipe.EndPoint = p;
+      if (On()) return radius * f;
+    }
+    return double.NaN;
   }
 
   private static Dictionary<string, double> RadiusMap(JsonObject? parameters, string key)

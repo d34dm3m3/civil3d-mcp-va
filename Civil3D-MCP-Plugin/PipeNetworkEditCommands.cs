@@ -522,6 +522,8 @@ public static partial class PipeNetworkCommands
         var pos = w.End == "start" ? ConnectorPositionType.Start : ConnectorPositionType.End;
         var before = w.End == "start" ? pipe.StartPoint : pipe.EndPoint;
         var distance = Math.Sqrt(Math.Pow(before.X - st.Position.X, 2) + Math.Pow(before.Y - st.Position.Y, 2));
+        double? kept = null;
+        var held = !dryRun;
         if (!dryRun)
         {
           pipe.ConnectToStructure(pos, st.ObjectId, force: true);
@@ -530,15 +532,32 @@ public static partial class PipeNetworkCommands
           {
             if (w.End == "start") pipe.StartPoint = before; else pipe.EndPoint = before;
           }
+          // C257: putting the end back can make Civil drop the connection again (live test 2026-11-30); then the end is
+          // moved toward the structure centre until the connection holds, along the pipe's own line and grade
+          var connectedId = w.End == "start" ? pipe.StartStructureId : pipe.EndStructureId;
+          if (connectedId != st.ObjectId && distance > 1e-6)
+          {
+            var other = w.End == "start" ? pipe.EndPoint : pipe.StartPoint;
+            var c2 = new Point2d(st.Position.X, st.Position.Y);
+            var inward = (new Point2d(before.X, before.Y) - c2) / distance;
+            var line = new Vector2d(before.X - other.X, before.Y - other.Y);
+            double Z(Point2d q) => line.Length < 1e-9 ? before.Z
+              : other.Z + (before.Z - other.Z) * (new Vector2d(q.X - other.X, q.Y - other.Y).DotProduct(line) / line.LengthSqrd);
+            var r = HoldConnection(pipe, pos, st.ObjectId, c2, inward, distance, Z);
+            held = !double.IsNaN(r);
+            if (held) kept = Math.Round(r, 4);
+          }
         }
-        result.Add(new Dictionary<string, object?>
+        var item = new Dictionary<string, object?>
         {
           ["pipe"] = pipe.Name,
           ["end"] = w.End,
           ["structure"] = st.Name,
           ["planDistanceToStructure"] = Math.Round(distance, 4),
-          ["connected"] = !dryRun,
-        });
+          ["connected"] = held,
+        };
+        if (kept != null) item["keptAtDistance"] = kept;
+        result.Add(item);
       }
       return new Dictionary<string, object?> { ["networkName"] = network.Name, ["dryRun"] = dryRun, ["connections"] = result, ["count"] = result.Count };
     });

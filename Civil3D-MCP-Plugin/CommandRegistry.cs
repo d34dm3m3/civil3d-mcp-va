@@ -189,6 +189,12 @@ public static class CommandRegistry
     R("listPointGroups", "Point", R_, (p, ct) => PointCommands.ListPointGroupsAsync());
     R("importCogoPoints", "Point", W_, (p, ct) => PointCommands.ImportCogoPointsAsync(p));
     R("deleteCogoPoints", "Point", W_, (p, ct) => PointCommands.DeleteCogoPointsAsync(p));
+    R("importSurveyPoints", "Point", W_, (p, ct) => SurveyCommands.ImportSurveyPointsAsync(p));   // C242
+    R("surveyStructures", "Point", R_, (p, ct) => PipeNetworkCommands.SurveyStructuresAsync(p));   // C243
+    R("setCogoPointsStyle", "Point", W_, (p, ct) => SurveyCommands.SetCogoPointsStyleAsync(p));   // C244
+    R("syncDescriptionKeys", "Point", W_, (p, ct) => SurveyCommands.SyncDescriptionKeysAsync(p));   // C249
+    R("ensureSurveyLabelStyles", "Point", W_, (p, ct) => SurveyCommands.EnsureSurveyLabelStylesAsync(p));   // C251
+    R("setCogoPoints", "Point", W_, (p, ct) => PointCommands.SetCogoPointsAsync(p));   // C254
     R("listAlignments", "Alignment", R_, (p, ct) => AlignmentCommands.ListAlignmentsAsync());
     R("getAlignment", "Alignment", R_, (p, ct) => AlignmentCommands.GetAlignmentAsync(p));
     R("alignmentStationToPoint", "Alignment", R_, (p, ct) => AlignmentCommands.StationToPointAsync(p));
@@ -218,7 +224,13 @@ public static class CommandRegistry
     R("addSurfaceBreakline", "Surface", W_, (p, ct) => SurfaceCommands.AddSurfaceBreaklineAsync(p));
     R("addSurfaceBoundary", "Surface", W_, (p, ct) => SurfaceCommands.AddSurfaceBoundaryAsync(p));
     R("pasteSurface", "SurfaceEdit", W_, (p, ct) => SurfaceEditCommands.PasteSurfaceAsync(p));
+    R("raiseSurface", "SurfaceEdit", W_, (p, ct) => SurfaceEditCommands.RaiseSurfaceAsync(p));   // C258
     R("simplifySurface", "SurfaceEdit", W_, (p, ct) => SurfaceEditCommands.SimplifySurfaceAsync(p));
+    R("getSurfaceDefinition", "SurfaceEdit", R_, (p, ct) => SurfaceEditCommands.GetSurfaceDefinitionAsync(p));   // C259
+    R("removeSurfaceOperations", "SurfaceEdit", W_, (p, ct) => SurfaceEditCommands.RemoveSurfaceOperationsAsync(p));   // C259
+    R("moveSurfaceOperation", "SurfaceEdit", W_, (p, ct) => SurfaceEditCommands.MoveSurfaceOperationAsync(p));   // C259b
+    R("addSurfacePointFile", "SurfaceEdit", W_, (p, ct) => SurfaceEditCommands.AddSurfacePointFileAsync(p));   // C259d
+    R("setSurfacePointFileName", "SurfaceEdit", W_, (p, ct) => SurfaceEditCommands.SetSurfacePointFileNameAsync(p));   // C259e
     R("setSurfaceBuildOptions", "SurfaceEdit", W_, (p, ct) => SurfaceEditCommands.SetSurfaceBuildOptionsAsync(p));
     R("findSurfaceGaps", "SurfaceEdit", R_, (p, ct) => SurfaceEditCommands.FindSurfaceGapsAsync(p));
     R("extractSurfaceContours", "Surface", W_, (p, ct) => SurfaceCommands.ExtractSurfaceContoursAsync(p));
@@ -398,6 +410,7 @@ public static class CommandRegistry
     R("deletePointGroup", "PointGroup", W_, (p, ct) => PointGroupCommands.DeletePointGroupAsync(p));
     R("exportCogoPoints", "PointGroup", W_, (p, ct) => PointGroupCommands.ExportCogoPointsAsync(p));
     R("transformCogoPoints", "PointGroup", W_, (p, ct) => PointGroupCommands.TransformCogoPointsAsync(p));
+    R("addPointGroupToSurface", "PointGroup", W_, (p, ct) => PointGroupCommands.AddPointGroupToSurfaceAsync(p));   // C255
 
     // COGO
     R("cogoInverse", "Cogo", W_, (p, ct) => CogoCommands.CogoInverseAsync(p));
