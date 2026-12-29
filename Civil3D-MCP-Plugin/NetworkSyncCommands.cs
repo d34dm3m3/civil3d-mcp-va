@@ -162,6 +162,7 @@ public static partial class PipeNetworkCommands
       {
         ["networkName"] = network.Name, ["dryRun"] = dryRun, ["createdNetwork"] = createdNetwork,
         ["created"] = created, ["updated"] = updated, ["unchanged"] = unchanged, ["deleted"] = deleted, ["locked"] = core.Locked,
+        ["rimHeld"] = core.RimHeld is { Count: > 0 } rh ? rh : null,
         ["trimmed"] = trimmed?.Count(t => t.TryGetValue("moved", out var m) && m is double v && v > 1e-6),
         ["counts"] = new Dictionary<string, int> { ["created"] = created.Count, ["updated"] = updated.Count, ["unchanged"] = unchanged.Count,
           ["deleted"] = deleted.Count, ["locked"] = core.Locked.Count },
@@ -170,7 +171,7 @@ public static partial class PipeNetworkCommands
   }
 
   private sealed record SyncResult(List<string> Created, List<Dictionary<string, object?>> Updated, List<string> Unchanged,
-    List<string> Deleted, List<Pipe> Synced, List<Dictionary<string, object?>> Locked);
+    List<string> Deleted, List<Pipe> Synced, List<Dictionary<string, object?>> Locked, List<Dictionary<string, object?>>? RimHeld = null);
   /// <summary>C191 core, shared with C192: brings the named parts of a network to the given state. deleteScope: parts not
   /// given whose name it accepts are erased (null: nothing erased). C226: locked parts are compared but not changed,
   /// not reconnected and not erased; they are reported under Locked. C256 renames (drawing name -> spec name): an
@@ -220,6 +221,7 @@ public static partial class PipeNetworkCommands
       var deleted = new List<string>();
       var locked = new List<Dictionary<string, object?>>();
       var structById = new Dictionary<string, Structure>(StringComparer.OrdinalIgnoreCase);
+      var wantRim = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);   // C268
 
       foreach (var s in sIn)
       {
@@ -239,6 +241,7 @@ public static partial class PipeNetworkCommands
           { what.Add("location"); if (write) st.Location = new Point3d(s.X, s.Y, st.Location.Z); }
           if (Math.Abs(st.RimElevation - rim) > 0.0005 || st.AutomaticRimSurfaceAdjustment)
           { what.Add("rim"); if (write) { st.AutomaticRimSurfaceAdjustment = false; st.RimElevation = rim; } }
+          if (write) wantRim[s.Name] = rim;
           // Civil lowers the sump to the lowest connected pipe invert (at the wall when trimmed, C190), so the sump counts as
           // unchanged when it equals min(wanted sump, lowest invert)
           var sumpExpected = s.Sump == null ? (double?)null
@@ -261,6 +264,7 @@ public static partial class PipeNetworkCommands
           ns.RimElevation = rim;
           if (s.Sump != null) { ns.ControlSumpBy = StructureControlSumpType.ByElevation; ns.SumpElevation = s.Sump.Value; }
           structById[s.Name] = ns;
+          wantRim[s.Name] = rim;
         }
       }
       Structure? S(string? n) => n == null ? null : structById.TryGetValue(n, out var x) ? x : exS.TryGetValue(n, out x) ? x : null;
@@ -379,6 +383,29 @@ public static partial class PipeNetworkCommands
             st.SumpElevation = want;
           }
         }
+      // C268: the rim again after the pipes and sumps, read back. Civil keeps a part's minimum height (rim - sump): a
+      // lower sump pushes the rim up (a cone manhole over a large pipe), and setting the rim then does not hold. Such a
+      // structure is answered under rimHeld and its rim does not count as changed, so a rerun does not report it again.
+      var rimHeld = new List<Dictionary<string, object?>>();
+      if (!dryRun)
+        foreach (var (n, want) in wantRim)
+        {
+          var st = S(n);
+          if (st == null || Math.Abs(st.RimElevation - want) <= 0.0005) continue;
+          if (!st.IsWriteEnabled) st.UpgradeOpen();
+          st.AutomaticRimSurfaceAdjustment = false;
+          st.RimElevation = want;
+          if (Math.Abs(st.RimElevation - want) <= 0.001) continue;
+          rimHeld.Add(new Dictionary<string, object?>
+          {
+            ["name"] = n, ["wantedRim"] = Math.Round(want, 3), ["rim"] = Math.Round(st.RimElevation, 3), ["sump"] = Math.Round(st.SumpElevation, 3),
+            ["height"] = Math.Round(st.RimElevation - st.SumpElevation, 3), ["wantedHeight"] = Math.Round(want - st.SumpElevation, 3),
+            ["partSizeName"] = st.PartSizeName,
+            ["reason"] = "the part keeps a larger minimum height than wanted rim - sump; use a part without cone or another size",
+          });
+          var u = updated.FirstOrDefault(d => string.Equals(d["name"] as string, n, StringComparison.OrdinalIgnoreCase) && (d["kind"] as string) == "structure");
+          if (u?["changed"] is List<string> w && w.Remove("rim") && w.Count == 0) { updated.Remove(u); unchanged.Add(n); }
+        }
       if (deleteScope != null)
       {
         var keep = new HashSet<string>(pIn.Select(p => p.Name).Concat(sNames), StringComparer.OrdinalIgnoreCase);
@@ -396,7 +423,7 @@ public static partial class PipeNetworkCommands
           }
       }
 
-    return new SyncResult(created, updated, unchanged, deleted, syncedPipes, locked);
+    return new SyncResult(created, updated, unchanged, deleted, syncedPipes, locked, rimHeld);
   }
 
   /// <summary>C263 (2026-12-09): after SyncCore has set a pipe end, the end is checked against the structure it was
